@@ -1,0 +1,74 @@
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 608937d..4de1a1f 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -942,6 +942,19 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperOv8865, "ov8865")
+ 
++class CameraSensorHelperOv9734 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperOv9734()
++	{
++		/* Sensor default black level target: 0x10 at 10 bits. */
++		blackLevel_ = 1024;
++		/* Analogue gain is a Q4 value, 16 is unity gain. */
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 16 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperOv9734, "ov9734")
++
+ class CameraSensorHelperOv13858 : public CameraSensorHelper
+ {
+ public:
+diff --git a/src/libcamera/sensor/camera_sensor_legacy.cpp b/src/libcamera/sensor/camera_sensor_legacy.cpp
+index 792e4b0..fe5664e 100644
+--- a/src/libcamera/sensor/camera_sensor_legacy.cpp
++++ b/src/libcamera/sensor/camera_sensor_legacy.cpp
+@@ -156,6 +156,7 @@ private:
+ 
+ CameraSensorLegacy::CameraSensorLegacy(const MediaEntity *entity)
+ 	: entity_(entity), pad_(UINT_MAX), staticProps_(nullptr),
++	  testPatternMode_(controls::draft::TestPatternModeOff),
+ 	  bayerFormat_(nullptr), supportHFlips_(false), supportVFlips_(false),
+ 	  flipsAlterBayerOrder_(false), properties_(properties::properties)
+ {
+diff --git a/src/libcamera/sensor/camera_sensor_raw.cpp b/src/libcamera/sensor/camera_sensor_raw.cpp
+index 55b386c..b87ec0e 100644
+--- a/src/libcamera/sensor/camera_sensor_raw.cpp
++++ b/src/libcamera/sensor/camera_sensor_raw.cpp
+@@ -164,8 +164,10 @@ private:
+  */
+ 
+ CameraSensorRaw::CameraSensorRaw(const MediaEntity *entity)
+-	: entity_(entity), staticProps_(nullptr), supportHFlips_(false),
+-	  supportVFlips_(false), flipsAlterBayerOrder_(false),
++	: entity_(entity), staticProps_(nullptr),
++	  testPatternMode_(controls::draft::TestPatternModeOff),
++	  supportHFlips_(false), supportVFlips_(false),
++	  flipsAlterBayerOrder_(false),
+ 	  properties_(properties::properties)
+ {
+ }
+diff --git a/src/libcamera/pipeline/ipu3/ipu3.cpp b/src/libcamera/pipeline/ipu3/ipu3.cpp
+index 46af776..df49381 100644
+--- a/src/libcamera/pipeline/ipu3/ipu3.cpp
++++ b/src/libcamera/pipeline/ipu3/ipu3.cpp
+@@ -444,10 +444,14 @@ PipelineHandlerIPU3::generateConfiguration(Camera *camera, std::span<const Strea
+ 		case StreamRole::VideoRecording: {
+ 			/*
+ 			 * Default viewfinder and videorecording to 1280x720,
+-			 * capped to the maximum sensor resolution and aligned
++			 * capped to the largest output strictly smaller than
++			 * the sensor resolution (see validate()) and aligned
+ 			 * to the ImgU output constraints.
+ 			 */
+-			size = sensorResolution.boundedTo(kViewfinderSize)
++			size = sensorResolution.shrunkBy({ 1, 1 })
++					       .alignedDownTo(ImgUDevice::kOutputMarginWidth,
++							      ImgUDevice::kOutputMarginHeight)
++					       .boundedTo(kViewfinderSize)
+ 					       .alignedDownTo(ImgUDevice::kOutputAlignWidth,
+ 							      ImgUDevice::kOutputAlignHeight);
+ 			pixelFormat = formats::NV12;
