@@ -1,4 +1,4 @@
-From 6ca748da59f8a40b70f4c0ffcf632c93d95fed1b Mon Sep 17 00:00:00 2001
+From fa6b02270a374ea0c813bcaddafc4fdc02df5b70 Mon Sep 17 00:00:00 2001
 From: Dorian Stoll <dorian.stoll@tmsp.io>
 Date: Sun, 11 Dec 2022 12:03:38 +0100
 Subject: [PATCH] iommu: intel: Disable source id verification for ITHC
@@ -39,7 +39,7 @@ index 25c26f706..772bb0d8e 100644
 -- 
 2.56.1
 
-From bbd131c9d364708861d330efb552387e4b7be0d8 Mon Sep 17 00:00:00 2001
+From 137ec83d16968e69236b8e1a273f4ed67f5114f5 Mon Sep 17 00:00:00 2001
 From: quo <tuple@list.ru>
 Date: Sun, 11 Dec 2022 12:10:54 +0100
 Subject: [PATCH] hid: Add support for Intel Touch Host Controller
@@ -2775,6 +2775,48 @@ index 000000000..aec320d4e
 +
 +int ithc_reset(struct ithc *ithc);
 +
+-- 
+2.56.1
+
+From 188788baf78e50cb0c4b957ba9f20a2486f93331 Mon Sep 17 00:00:00 2001
+From: technosf <535060+technosf@users.noreply.github.com>
+Date: Mon, 2 Nov 2026 16:39:19 -0800
+Subject: [PATCH] HID: intel-thc-hid: intel-thc: Use page count when copying
+ read DMA buffer
+
+sg_copy_to_buffer() walks the CPU-side scatterlist, so it needs the
+number of pages passed to dma_map_sg(), not the number of mapped
+entries that calc_message_len() derives from the PRD table. With an
+IOMMU, dma_map_sg() can merge pages, so the PRD table holds fewer
+entries than the scatterlist has pages. The copy then stops early
+(e.g. "Copied 4096 bytes instead of requested 7492") and the read
+fails with -EIO, which leaves the touch controller stuck when a
+stylus sends large reports.
+
+Use the page count stored in sgls_nent_pages[] instead.
+
+Fixes: a688404b2e20 ("HID: intel-thc-hid: intel-thc: Add THC DMA interfaces")
+Link: https://github.com/linux-surface/linux-surface/issues/2261
+Signed-off-by: technosf <535060+technosf@users.noreply.github.com>
+Patchset: ithc
+---
+ drivers/hid/intel-thc-hid/intel-thc/intel-thc-dma.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/hid/intel-thc-hid/intel-thc/intel-thc-dma.c b/drivers/hid/intel-thc-hid/intel-thc/intel-thc-dma.c
+index 7ceb8aeec..80ac4bb44 100644
+--- a/drivers/hid/intel-thc-hid/intel-thc/intel-thc-dma.c
++++ b/drivers/hid/intel-thc-hid/intel-thc/intel-thc-dma.c
+@@ -641,7 +641,8 @@ static int read_dma_buffer(struct thc_device *dev,
+ 	}
+ 
+ 	sg = read_config->sgls[prd_table_index];
+-	ret = sg_copy_to_buffer(sg, nent, read_buff, mes_len);
++	ret = sg_copy_to_buffer(sg, read_config->sgls_nent_pages[prd_table_index],
++				read_buff, mes_len);
+ 	if (ret != mes_len) {
+ 		dev_err_once(dev->dev, "Copied %zu bytes instead of requested %zu\n",
+ 			     ret, mes_len);
 -- 
 2.56.1
 
