@@ -1087,3 +1087,125 @@ index 02236f3db..d90f135bc 100644
 -- 
 2.56.1
 
+From 8422d35bf75750ae30506d214757797aee9061aa Mon Sep 17 00:00:00 2001
+From: "D. Manresa" <dmanresa@gmail.com>
+Date: Mon, 31 Aug 2026 12:23:06 +0200
+Subject: [PATCH 1/2] platform/x86: int3472: map the ov7251 power enable GPIO
+ to "vdda"
+
+On IPU6 designs carrying an OV7251 IR sensor (ACPI HID INT347E) the INT3472
+describes the sensor's single gated rail as a power-enable GPIO, which the
+driver registers as a regulator with con_id "avdd". The ov7251 driver and its
+DT bindings name the sensor supplies vdda, vddd and vdddo, so the lookup finds
+nothing, the rail is never enabled, and probe fails on the first I2C access:
+
+  int3472-discrete INT3472:02: avdd  \_SB.GPI0 pin 131 active-high
+  ov7251 i2c-INT347E:00: supply vdda not found, using dummy regulator
+  ov7251 i2c-INT347E:00: probe with driver ov7251 failed with error -121
+
+Map the power-enable GPIO to con_id "vdda" for INT347E, the same way the
+existing entries map it to "vdd" for the mt9m114 and to "vana" for the imx471.
+The sensor's other two supplies keep falling back to the dummy regulator,
+which is correct here: the firmware gates a single rail.
+
+The table already has an INT347E entry mapping the reset GPIO to "enable",
+added when the ov7251 was brought up on these machines; this is the same class
+of firmware-vs-binding name mismatch for the remaining pin.
+
+Tested on a Microsoft Surface Pro 7+ (Tiger Lake, IPU6): with this change the
+IR sensor probes, the illuminator strobes, and the camera streams 640x480 at
+30 fps through libcamera. The same failure was reproduced independently on a
+second Pro 7+ running stock firmware and a distro kernel, with no out-of-tree
+code, in [1].
+
+Developed with the assistance of an AI tool (Claude) and verified on hardware.
+
+Link: https://github.com/linux-surface/linux-surface/issues/1702 [1]
+Reviewed-by: Hans de Goede <johannes.goede@oss.qualcomm.com>
+Signed-off-by: D. Manresa <dmanresa@gmail.com>
+Tested-by: Jakob Berg Jespersen <dev@berg.pm>   # Surface Pro 7+, probe/power-on
+Signed-off-by: Sakari Ailus <sakari.ailus@linux.intel.com>
+(cherry picked from commit 59cab094b8b50d7d4483bb04143294e1fb66aacc)
+Patchset: cameras
+---
+ drivers/platform/x86/intel/int3472/discrete.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/platform/x86/intel/int3472/discrete.c b/drivers/platform/x86/intel/int3472/discrete.c
+index 59892bc08f26..8be18ef262ec 100644
+--- a/drivers/platform/x86/intel/int3472/discrete.c
++++ b/drivers/platform/x86/intel/int3472/discrete.c
+@@ -144,6 +144,11 @@ static const char * const power_enable_hids_enable[] = {
+ 	NULL
+ };
+ 
++static const char * const power_enable_hids_vdda[] = {
++	"INT347E", /* ov7251 */
++	NULL
++};
++
+ /**
+  * struct int3472_gpio_map - Map GPIOs to whatever is expected by the
+  * sensor driver (as in DT bindings)
+@@ -179,6 +184,13 @@ static const struct int3472_gpio_map int3472_gpio_map[] = {
+ 		.type_to = INT3472_GPIO_TYPE_RESET,
+ 		.con_id = "enable",
+ 	},
++	{	/* Sensors which expect "vdda" as con_id for power enable */
++		.hids = power_enable_hids_vdda,
++		.type_from = INT3472_GPIO_TYPE_POWER_ENABLE,
++		.type_to = INT3472_GPIO_TYPE_POWER_ENABLE,
++		.con_id = "vdda",
++		.enable_time_us = GPIO_REGULATOR_ENABLE_TIME,
++	},
+ 	{	/* Sensors which expect "vana" as con_id for power enable */
+ 		.hids = power_enable_hids_vana,
+ 		.type_from = INT3472_GPIO_TYPE_POWER_ENABLE,
+-- 
+2.56.1
+
+
+From e98f843bb60387d348bfeab78e4dd097924442d4 Mon Sep 17 00:00:00 2001
+From: Jan Baisch <jan.baisch@protonmail.com>
+Date: Wed, 12 Aug 2026 21:12:14 +0200
+Subject: [PATCH 2/2] media: ipu-bridge: fix rear camera rotation on Surface
+ Pro 12 Intel
+
+Firmware reports zero rotation for the OVTID858 rear sensor on the
+Surface Pro for Business 13in 12th Ed Intel, so userspace displays the
+image upside down. Add the model and sensor to the existing rotation
+quirk table.
+
+The original entry was tested on the SP12 Intel: the rear image was
+upright at 180 degrees and the front camera stayed at zero degrees.
+
+Signed-off-by: Jan Baisch <jan.baisch@protonmail.com>
+Link: https://github.com/linux-surface/kernel/pull/175
+Patchset: cameras
+---
+ drivers/media/pci/intel/ipu-bridge.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/media/pci/intel/ipu-bridge.c b/drivers/media/pci/intel/ipu-bridge.c
+index ccddcbeae51d..c401c5ebeb62 100644
+--- a/drivers/media/pci/intel/ipu-bridge.c
++++ b/drivers/media/pci/intel/ipu-bridge.c
+@@ -292,6 +292,15 @@ static const struct dmi_system_id upside_down_sensor_dmi_ids[] = {
+ 		},
+ 		.driver_data = "INT33BE",
+ 	},
++	{
++		.matches = {
++			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Microsoft Corporation"),
++			DMI_EXACT_MATCH(DMI_PRODUCT_NAME,
++					"Surface Pro for Business 13in 12th Ed Intel"),
++		},
++		/* OVTID858 is the rear camera on this model. */
++		.driver_data = "OVTID858",
++	},
+ 	{} /* Terminating entry */
+ };
+ 
+-- 
+2.56.1
+

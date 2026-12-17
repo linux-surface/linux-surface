@@ -24,3 +24,7 @@ configs and rotation quirks for the Surface Pro 9.
 - *media: ipu-bridge: Add front camera rotation quirks for Surface Pro 8 and
   9*: Only the Surface Pro 8 quirk.
 - *media: ipu-bridge: fix rear camera rotation on Surface Pro 9*: Dropped.
+- *media: ipu-bridge: fix the OVTID858 link frequency count*: Dropped, only
+  changes the sensor config that is left out above.
+- *media: ipu-bridge: fix rear camera rotation on Surface Pro 12 Intel*: Added
+  after the Surface Pro 8 quirk instead (context only).
