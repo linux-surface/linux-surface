@@ -1807,592 +1807,7 @@ index 13031c329..40d5d50ec 100644
 -- 
 2.56.1
 
-From bad7224dfd6f724af31a8e379e0b3c275c11be8a Mon Sep 17 00:00:00 2001
-From: Jairo Valdivia <valdiviaprado.ing@gmail.com>
-Date: Mon, 2 Nov 2026 08:46:50 -0700
-Subject: [PATCH] HID: Assign HID_GROUP_SURFACE_UCSI to Microsoft Surface UCSI
- collections
-
-Microsoft Surface devices whose System Aggregator Module (SSAM) exposes
-a USB Type-C UCSI Platform Policy Manager over HID advertise a vendor
-application collection (Usage Page 0xFF00, Usage 0xF900; matched on
-Windows by SurfaceUcmUcsiHidClient.inf via HID\VID_045E&UP:FF00_U:F900).
-
-Because multiple unrelated SSAM HID functions can share the same VID:PID
-(for example, Surface Book 3 Base 045E:09A6 exposes both UCSI PPM
-collection 0xFF00:0xF900 and CFU firmware update collection 0xFF0B:0x0101),
-and hid-generic yields devices based solely on hid_device_id table matches
-without consulting .match(), assign HID_GROUP_SURFACE_UCSI during report
-descriptor scanning so a dedicated UCSI HID transport driver can bind
-cleanly across all Surface models without disturbing sibling collections.
-
-Signed-off-by: Jairo Valdivia <valdiviaprado.ing@gmail.com>
-Patchset: surface-sam
----
- drivers/hid/hid-core.c | 8 ++++++++
- include/linux/hid.h    | 1 +
- 2 files changed, 9 insertions(+)
-
-diff --git a/drivers/hid/hid-core.c b/drivers/hid/hid-core.c
-index a71ddaa81..fbccf905f 100644
---- a/drivers/hid/hid-core.c
-+++ b/drivers/hid/hid-core.c
-@@ -888,6 +888,14 @@ static void hid_scan_collection(struct hid_parser *parser, unsigned type)
- 					(HID_UP_GOOGLEVENDOR | 0x0001))
- 				parser->device->group =
- 					HID_GROUP_VIVALDI;
-+
-+	if (hid->vendor == USB_VENDOR_ID_MICROSOFT &&
-+	    type == HID_COLLECTION_APPLICATION &&
-+	    (parser->global.usage_page << 16) == HID_UP_MSVENDOR)
-+		for (i = 0; i < parser->local.usage_index; i++)
-+			if (parser->local.usage[i] ==
-+					(HID_UP_MSVENDOR | 0xf900))
-+				hid->group = HID_GROUP_SURFACE_UCSI;
- }
- 
- static int hid_scan_main(struct hid_parser *parser, struct hid_item *item)
-diff --git a/include/linux/hid.h b/include/linux/hid.h
-index 8d17b7416..a257e8e82 100644
---- a/include/linux/hid.h
-+++ b/include/linux/hid.h
-@@ -441,6 +441,7 @@ struct hid_item {
- #define HID_GROUP_STEAM				0x0103
- #define HID_GROUP_LOGITECH_27MHZ_DEVICE		0x0104
- #define HID_GROUP_VIVALDI			0x0105
-+#define HID_GROUP_SURFACE_UCSI			0x0106
- 
- /*
-  * HID protocol status
--- 
-2.56.1
-
-From 6b491681a9fdf683e1ac2407e6526f282230d810 Mon Sep 17 00:00:00 2001
-From: Jairo Valdivia <valdiviaprado.ing@gmail.com>
-Date: Mon, 2 Nov 2026 08:46:50 -0700
-Subject: [PATCH] usb: typec: ucsi: Add Microsoft Surface HID transport driver
-
-Several Microsoft Surface devices (including Surface Book 3 and Surface
-Pro X) do not expose an ACPI UCSI device (PNP0CA0 / USBC000). Instead,
-their Surface System Aggregator Module (SSAM) exposes a UCSI v1.x
-Platform Policy Manager over HID application collection 0xFF00:0xF900
-(matched by HID_GROUP_SURFACE_UCSI), using:
-
-- Feature Report 0x32 (49 bytes): standard 48-byte UCSI v1.x data block
-  (VERSION, RESERVED/seq, CCI, CONTROL, 16-byte MESSAGE_IN, 16-byte
-  MESSAGE_OUT) prefixed by report ID 0x32.
-- Input Report 0x32: asynchronous notification signalling a CCI update,
-  after which the updated UCSI state is read via Feature Report 0x32.
-- Feature Report 0x33 (3 bytes): PPM capability summary (connector count
-  and UDC support flag).
-
-Add ucsi_surface_hid to bridge this HID transport to the Linux UCSI core,
-exposing /sys/class/typec/port* and ucsi-source-psy-* power_supply
-telemetry, with workarounds for SAM UCSI firmware quirks:
-
-- Report UCSI v1.1 unconditionally, as SAM does not populate the version
-  field in Feature Report 0x32.
-- Synthesize UCSI_CCI_COMMAND_COMPLETE when SAM sets
-  UCSI_CCI_NOT_SUPPORTED or UCSI_CCI_ERROR without command completion.
-- Strip the leading 1-byte entry length (0x06) prepended by SAM to
-  UCSI_GET_ALTERNATE_MODES responses.
-- Ensure UCSI_ENABLE_NTFY_CMD_COMPLETE is set on empty-mask
-  UCSI_SET_NOTIFICATION_ENABLE commands so SAM clears RESET_COMPLETE.
-
-Tested on Surface Book 3 (0019:045E:09A6) and Surface Pro X
-(0019:045E:0922).
-
-Closes: https://github.com/linux-surface/surface-pro-x/issues/35
-Signed-off-by: Jairo Valdivia <valdiviaprado.ing@gmail.com>
-Patchset: surface-sam
----
- drivers/usb/typec/ucsi/Kconfig            |  13 +
- drivers/usb/typec/ucsi/Makefile           |   1 +
- drivers/usb/typec/ucsi/ucsi_surface_hid.c | 440 ++++++++++++++++++++++
- 3 files changed, 454 insertions(+)
- create mode 100644 drivers/usb/typec/ucsi/ucsi_surface_hid.c
-
-diff --git a/drivers/usb/typec/ucsi/Kconfig b/drivers/usb/typec/ucsi/Kconfig
-index 87dd992a4..4325a0620 100644
---- a/drivers/usb/typec/ucsi/Kconfig
-+++ b/drivers/usb/typec/ucsi/Kconfig
-@@ -104,4 +104,17 @@ config UCSI_HUAWEI_GAOKUN
- 	  To compile the driver as a module, choose M here: the module will be
- 	  called ucsi_huawei_gaokun.
- 
-+config UCSI_SURFACE_HID
-+	tristate "UCSI HID Interface Driver for Microsoft Surface"
-+	depends on HID
-+	default SURFACE_HID
-+	help
-+	  This driver enables UCSI support on Microsoft Surface platforms that
-+	  expose a UCSI Platform Policy Manager (PPM) over the Surface System
-+	  Aggregator Module (SSAM) HID transport (application collection
-+	  0xFF00:0xF900), such as Surface Book 3 and Surface Pro X.
-+
-+	  To compile the driver as a module, choose M here: the module will be
-+	  called ucsi_surface_hid.
-+
- endif
-diff --git a/drivers/usb/typec/ucsi/Makefile b/drivers/usb/typec/ucsi/Makefile
-index c7e38bf01..15c21ae34 100644
---- a/drivers/usb/typec/ucsi/Makefile
-+++ b/drivers/usb/typec/ucsi/Makefile
-@@ -28,3 +28,4 @@ obj-$(CONFIG_UCSI_PMIC_GLINK)		+= ucsi_glink.o
- obj-$(CONFIG_CROS_EC_UCSI)		+= cros_ec_ucsi.o
- obj-$(CONFIG_UCSI_LENOVO_YOGA_C630)	+= ucsi_yoga_c630.o
- obj-$(CONFIG_UCSI_HUAWEI_GAOKUN)	+= ucsi_huawei_gaokun.o
-+obj-$(CONFIG_UCSI_SURFACE_HID)		+= ucsi_surface_hid.o
-diff --git a/drivers/usb/typec/ucsi/ucsi_surface_hid.c b/drivers/usb/typec/ucsi/ucsi_surface_hid.c
-new file mode 100644
-index 000000000..45458788e
---- /dev/null
-+++ b/drivers/usb/typec/ucsi/ucsi_surface_hid.c
-@@ -0,0 +1,440 @@
-+// SPDX-License-Identifier: GPL-2.0
-+/*
-+ * UCSI-over-HID transport driver for Microsoft Surface devices.
-+ *
-+ * Exposes standard USB Type-C Connector System Software Interface (UCSI v1.x)
-+ * over the Surface System Aggregator Module (SSAM) HID transport for devices
-+ * advertising the Microsoft vendor UCSI PPM application collection
-+ * (HID\VID_045E&UP:FF00_U:F900), such as Surface Book 3 and Surface Pro X.
-+ *
-+ * Clean-room implementation based on HID report descriptor inspection and
-+ * live hardware verification on Surface Book 3.
-+ *
-+ * Copyright (C) 2026 Jairo Valdivia <valdiviaprado.ing@gmail.com>
-+ */
-+
-+#include <linux/build_bug.h>
-+#include <linux/hid.h>
-+#include <linux/kernel.h>
-+#include <linux/minmax.h>
-+#include <linux/module.h>
-+#include <linux/mutex.h>
-+#include <linux/slab.h>
-+#include <linux/types.h>
-+#include <linux/workqueue.h>
-+
-+#include "ucsi.h"
-+
-+#define USB_VENDOR_ID_MICROSOFT			0x045e
-+
-+#define SURFACE_UCSI_REPORT_ID_DATA		0x32
-+#define SURFACE_UCSI_REPORT_ID_CAPS		0x33
-+#define SURFACE_UCSI_MSG_SIZE			16
-+
-+struct surface_ucsi_hid_data_report {
-+	u8 report_id;
-+	__le16 version;
-+	__le16 seq;
-+	__le32 cci;
-+	__le64 control;
-+	u8 message_in[SURFACE_UCSI_MSG_SIZE];
-+	u8 message_out[SURFACE_UCSI_MSG_SIZE];
-+} __packed;
-+static_assert(sizeof(struct surface_ucsi_hid_data_report) == 49);
-+
-+struct surface_ucsi_hid_caps_report {
-+	u8 report_id;
-+	u8 num_connectors;
-+	u8 udc_supported;
-+} __packed;
-+static_assert(sizeof(struct surface_ucsi_hid_caps_report) == 3);
-+
-+struct surface_ucsi_hid {
-+	struct hid_device *hdev;
-+	struct ucsi *ucsi;
-+	struct work_struct notify_work;
-+
-+	struct mutex io_lock; /* Serializes HID raw feature requests and cache */
-+	struct surface_ucsi_hid_data_report *io_buf;
-+	struct surface_ucsi_hid_data_report rx_cache;
-+	bool cache_valid;
-+	u8 last_cmd;
-+
-+	u8 msg_out[SURFACE_UCSI_MSG_SIZE];
-+	size_t msg_out_len;
-+};
-+
-+static int surface_ucsi_hid_fetch_report(struct surface_ucsi_hid *ush, u32 *cci)
-+{
-+	u32 cci_val;
-+	int ret;
-+
-+	mutex_lock(&ush->io_lock);
-+
-+	memset(ush->io_buf, 0, sizeof(*ush->io_buf));
-+	ush->io_buf->report_id = SURFACE_UCSI_REPORT_ID_DATA;
-+
-+	ret = hid_hw_raw_request(ush->hdev, SURFACE_UCSI_REPORT_ID_DATA,
-+				 (u8 *)ush->io_buf, sizeof(*ush->io_buf),
-+				 HID_FEATURE_REPORT, HID_REQ_GET_REPORT);
-+	if (ret < 0)
-+		goto out_unlock;
-+	if (ret < (int)sizeof(*ush->io_buf)) {
-+		ret = -EPROTO;
-+		goto out_unlock;
-+	}
-+
-+	ush->rx_cache = *ush->io_buf;
-+
-+	/*
-+	 * SAM answers unsupported or failed commands (such as
-+	 * UCSI_GET_CABLE_PROPERTY) by setting UCSI_CCI_NOT_SUPPORTED or
-+	 * UCSI_CCI_ERROR without setting UCSI_CCI_COMMAND_COMPLETE. The UCSI
-+	 * core waits for UCSI_CCI_COMMAND_COMPLETE before checking error or
-+	 * support flags, so synthesize it here to avoid a 10-second timeout.
-+	 */
-+	cci_val = le32_to_cpu(ush->rx_cache.cci);
-+	if ((cci_val & (UCSI_CCI_NOT_SUPPORTED | UCSI_CCI_ERROR)) &&
-+	    !(cci_val & UCSI_CCI_COMMAND_COMPLETE)) {
-+		cci_val |= UCSI_CCI_COMMAND_COMPLETE;
-+		ush->rx_cache.cci = cpu_to_le32(cci_val);
-+	}
-+
-+	ush->cache_valid = true;
-+	if (cci)
-+		*cci = cci_val;
-+	ret = 0;
-+
-+out_unlock:
-+	mutex_unlock(&ush->io_lock);
-+	return ret;
-+}
-+
-+static int surface_ucsi_hid_read_version(struct ucsi *ucsi, u16 *version)
-+{
-+	/*
-+	 * SAM does not populate the version field in Feature Report 0x32
-+	 * (confirmed across Surface Book 3, Surface Pro X, and the Windows
-+	 * Dmf_UcsiHidTransport implementation). Because Report 0x32 carries
-+	 * fixed 16-byte MESSAGE_IN/MESSAGE_OUT buffers, this transport
-+	 * strictly implements UCSI v1.x.
-+	 */
-+	*version = UCSI_VERSION_1_1;
-+	return 0;
-+}
-+
-+static int surface_ucsi_hid_read_cci(struct ucsi *ucsi, u32 *cci)
-+{
-+	struct surface_ucsi_hid *ush = ucsi_get_drvdata(ucsi);
-+	bool valid;
-+
-+	mutex_lock(&ush->io_lock);
-+	valid = ush->cache_valid;
-+	if (valid)
-+		*cci = le32_to_cpu(ush->rx_cache.cci);
-+	mutex_unlock(&ush->io_lock);
-+
-+	if (!valid)
-+		return surface_ucsi_hid_fetch_report(ush, cci);
-+
-+	return 0;
-+}
-+
-+static int surface_ucsi_hid_poll_cci(struct ucsi *ucsi, u32 *cci)
-+{
-+	struct surface_ucsi_hid *ush = ucsi_get_drvdata(ucsi);
-+
-+	return surface_ucsi_hid_fetch_report(ush, cci);
-+}
-+
-+static int surface_ucsi_hid_read_message_in(struct ucsi *ucsi, void *val,
-+					    size_t val_len)
-+{
-+	struct surface_ucsi_hid *ush = ucsi_get_drvdata(ucsi);
-+
-+	if (val_len > SURFACE_UCSI_MSG_SIZE)
-+		return -EINVAL;
-+
-+	mutex_lock(&ush->io_lock);
-+	if (ush->last_cmd == UCSI_GET_ALTERNATE_MODES &&
-+	    ush->rx_cache.message_in[0] == sizeof(struct ucsi_altmode)) {
-+		/*
-+		 * SAM prepends a 1-byte entry length (0x06) before the
-+		 * UCSI_GET_ALTERNATE_MODES payload in MESSAGE_IN, shifting
-+		 * the struct ucsi_altmode fields by one byte and truncating
-+		 * the last byte of the 16-byte buffer. Strip the leading
-+		 * length byte and zero-pad any trailing byte.
-+		 */
-+		memset(val, 0, val_len);
-+		memcpy(val, &ush->rx_cache.message_in[1],
-+		       min_t(size_t, val_len, SURFACE_UCSI_MSG_SIZE - 1));
-+	} else {
-+		memcpy(val, ush->rx_cache.message_in, val_len);
-+	}
-+	mutex_unlock(&ush->io_lock);
-+
-+	return 0;
-+}
-+
-+static int surface_ucsi_hid_write_message_out(struct ucsi *ucsi, void *data,
-+					      size_t data_len)
-+{
-+	struct surface_ucsi_hid *ush = ucsi_get_drvdata(ucsi);
-+
-+	if (!data || !data_len || data_len > SURFACE_UCSI_MSG_SIZE)
-+		return -EINVAL;
-+
-+	mutex_lock(&ush->io_lock);
-+	memset(ush->msg_out, 0, sizeof(ush->msg_out));
-+	memcpy(ush->msg_out, data, data_len);
-+	ush->msg_out_len = data_len;
-+	mutex_unlock(&ush->io_lock);
-+
-+	return 0;
-+}
-+
-+static int surface_ucsi_hid_async_control(struct ucsi *ucsi, u64 command)
-+{
-+	struct surface_ucsi_hid *ush = ucsi_get_drvdata(ucsi);
-+	int ret;
-+
-+	/*
-+	 * When UCSI_CCI_RESET_COMPLETE is already set in CCI, ucsi_reset_ppm()
-+	 * sends a bare UCSI_SET_NOTIFICATION_ENABLE command with an empty
-+	 * notification mask to clear CCI before issuing UCSI_PPM_RESET. SAM
-+	 * ignores UCSI_SET_NOTIFICATION_ENABLE when the mask is zero, causing
-+	 * a 10-second timeout and WARN_ON(). Ensure UCSI_ENABLE_NTFY_CMD_COMPLETE
-+	 * is always set so SAM processes the command and clears RESET_COMPLETE.
-+	 */
-+	if (UCSI_COMMAND(command) == UCSI_SET_NOTIFICATION_ENABLE &&
-+	    !(command & ~0xffULL))
-+		command |= UCSI_ENABLE_NTFY_CMD_COMPLETE;
-+
-+	mutex_lock(&ush->io_lock);
-+
-+	ush->last_cmd = UCSI_COMMAND(command);
-+
-+	memset(ush->io_buf, 0, sizeof(*ush->io_buf));
-+	ush->io_buf->report_id = SURFACE_UCSI_REPORT_ID_DATA;
-+	/*
-+	 * Usage 0xF906 (seq) is a 16-bit sequence number field; Windows
-+	 * Dmf_UcsiHidTransport always writes 0.
-+	 */
-+	ush->io_buf->seq = cpu_to_le16(0);
-+	ush->io_buf->control = cpu_to_le64(command);
-+
-+	if (ush->msg_out_len) {
-+		memcpy(ush->io_buf->message_out, ush->msg_out, ush->msg_out_len);
-+		ush->msg_out_len = 0;
-+	}
-+
-+	ret = hid_hw_raw_request(ush->hdev, SURFACE_UCSI_REPORT_ID_DATA,
-+				 (u8 *)ush->io_buf, sizeof(*ush->io_buf),
-+				 HID_FEATURE_REPORT, HID_REQ_SET_REPORT);
-+
-+	mutex_unlock(&ush->io_lock);
-+
-+	return ret < 0 ? ret : 0;
-+}
-+
-+static const struct ucsi_operations surface_ucsi_hid_ops = {
-+	.read_version = surface_ucsi_hid_read_version,
-+	.read_cci = surface_ucsi_hid_read_cci,
-+	.poll_cci = surface_ucsi_hid_poll_cci,
-+	.read_message_in = surface_ucsi_hid_read_message_in,
-+	.write_message_out = surface_ucsi_hid_write_message_out,
-+	.sync_control = ucsi_sync_control_common,
-+	.async_control = surface_ucsi_hid_async_control,
-+};
-+
-+static void surface_ucsi_hid_notify_work(struct work_struct *work)
-+{
-+	struct surface_ucsi_hid *ush =
-+		container_of(work, struct surface_ucsi_hid, notify_work);
-+	u32 cci;
-+	int ret;
-+
-+	ret = surface_ucsi_hid_fetch_report(ush, &cci);
-+	if (ret) {
-+		hid_warn(ush->hdev, "failed to read UCSI feature report: %d\n",
-+			 ret);
-+		return;
-+	}
-+
-+	ucsi_notify_common(ush->ucsi, cci);
-+}
-+
-+static int surface_ucsi_hid_raw_event(struct hid_device *hdev,
-+				      struct hid_report *report,
-+				      u8 *data, int size)
-+{
-+	struct surface_ucsi_hid *ush = hid_get_drvdata(hdev);
-+
-+	if (!ush)
-+		return 0;
-+
-+	if (size < 1 || data[0] != SURFACE_UCSI_REPORT_ID_DATA)
-+		return 0;
-+
-+	schedule_work(&ush->notify_work);
-+	return 1;
-+}
-+
-+static void surface_ucsi_hid_log_caps(struct surface_ucsi_hid *ush)
-+{
-+	struct surface_ucsi_hid_caps_report tpl = {
-+		.report_id = SURFACE_UCSI_REPORT_ID_CAPS,
-+	};
-+	struct surface_ucsi_hid_caps_report *caps;
-+	int ret;
-+
-+	if (!ush->hdev->report_enum[HID_FEATURE_REPORT].report_id_hash[SURFACE_UCSI_REPORT_ID_CAPS])
-+		return;
-+
-+	caps = kmemdup(&tpl, sizeof(tpl), GFP_KERNEL);
-+	if (!caps)
-+		return;
-+
-+	ret = hid_hw_raw_request(ush->hdev, SURFACE_UCSI_REPORT_ID_CAPS,
-+				 (u8 *)caps, sizeof(*caps),
-+				 HID_FEATURE_REPORT, HID_REQ_GET_REPORT);
-+	if (ret == sizeof(*caps))
-+		hid_info(ush->hdev,
-+			 "Surface UCSI HID PPM (connectors=%u, udc_supported=%u)\n",
-+			 caps->num_connectors, caps->udc_supported);
-+
-+	kfree(caps);
-+}
-+
-+static int surface_ucsi_hid_probe(struct hid_device *hdev,
-+				  const struct hid_device_id *id)
-+{
-+	struct surface_ucsi_hid *ush;
-+	int ret;
-+
-+	ret = hid_parse(hdev);
-+	if (ret)
-+		return dev_err_probe(&hdev->dev, ret, "HID parse failed\n");
-+
-+	if (!hdev->report_enum[HID_FEATURE_REPORT].report_id_hash[SURFACE_UCSI_REPORT_ID_DATA])
-+		return -ENODEV;
-+
-+	ush = devm_kzalloc(&hdev->dev, sizeof(*ush), GFP_KERNEL);
-+	if (!ush)
-+		return -ENOMEM;
-+
-+	ush->io_buf = devm_kzalloc(&hdev->dev, sizeof(*ush->io_buf), GFP_KERNEL);
-+	if (!ush->io_buf)
-+		return -ENOMEM;
-+
-+	ush->hdev = hdev;
-+	mutex_init(&ush->io_lock);
-+	INIT_WORK(&ush->notify_work, surface_ucsi_hid_notify_work);
-+	hid_set_drvdata(hdev, ush);
-+
-+	ret = hid_hw_start(hdev, HID_CONNECT_HIDRAW);
-+	if (ret)
-+		return dev_err_probe(&hdev->dev, ret, "HID hw_start failed\n");
-+
-+	ret = hid_hw_open(hdev);
-+	if (ret) {
-+		dev_err_probe(&hdev->dev, ret, "HID hw_open failed\n");
-+		goto err_hw_stop;
-+	}
-+
-+	surface_ucsi_hid_log_caps(ush);
-+
-+	ush->ucsi = ucsi_create(&hdev->dev, &surface_ucsi_hid_ops);
-+	if (IS_ERR(ush->ucsi)) {
-+		ret = dev_err_probe(&hdev->dev, PTR_ERR(ush->ucsi),
-+				    "ucsi_create failed\n");
-+		goto err_hw_close;
-+	}
-+
-+	ucsi_set_drvdata(ush->ucsi, ush);
-+	hid_device_io_start(hdev);
-+
-+	ret = ucsi_register(ush->ucsi);
-+	if (ret) {
-+		dev_err_probe(&hdev->dev, ret, "ucsi_register failed\n");
-+		goto err_io_stop;
-+	}
-+
-+	return 0;
-+
-+err_io_stop:
-+	hid_device_io_stop(hdev);
-+	cancel_work_sync(&ush->notify_work);
-+	ucsi_destroy(ush->ucsi);
-+err_hw_close:
-+	hid_hw_close(hdev);
-+err_hw_stop:
-+	hid_hw_stop(hdev);
-+	hid_set_drvdata(hdev, NULL);
-+	return ret;
-+}
-+
-+static void surface_ucsi_hid_remove(struct hid_device *hdev)
-+{
-+	struct surface_ucsi_hid *ush = hid_get_drvdata(hdev);
-+
-+	ucsi_unregister(ush->ucsi);
-+	cancel_work_sync(&ush->notify_work);
-+	ucsi_destroy(ush->ucsi);
-+
-+	hid_hw_close(hdev);
-+	hid_hw_stop(hdev);
-+	hid_set_drvdata(hdev, NULL);
-+}
-+
-+#ifdef CONFIG_PM
-+static int surface_ucsi_hid_suspend(struct hid_device *hdev,
-+				    pm_message_t message)
-+{
-+	struct surface_ucsi_hid *ush = hid_get_drvdata(hdev);
-+	int ret;
-+
-+	ret = ucsi_suspend(ush->ucsi);
-+	cancel_work_sync(&ush->notify_work);
-+	return ret;
-+}
-+
-+static int surface_ucsi_hid_resume(struct hid_device *hdev)
-+{
-+	struct surface_ucsi_hid *ush = hid_get_drvdata(hdev);
-+
-+	return ucsi_resume(ush->ucsi);
-+}
-+
-+static int surface_ucsi_hid_reset_resume(struct hid_device *hdev)
-+{
-+	struct surface_ucsi_hid *ush = hid_get_drvdata(hdev);
-+
-+	return ucsi_resume(ush->ucsi);
-+}
-+#endif
-+
-+static const struct hid_device_id surface_ucsi_hid_table[] = {
-+	{ HID_DEVICE(HID_BUS_ANY, HID_GROUP_SURFACE_UCSI,
-+		     USB_VENDOR_ID_MICROSOFT, HID_ANY_ID) },
-+	{ }
-+};
-+MODULE_DEVICE_TABLE(hid, surface_ucsi_hid_table);
-+
-+static struct hid_driver surface_ucsi_hid_driver = {
-+	.name = "ucsi_surface_hid",
-+	.id_table = surface_ucsi_hid_table,
-+	.probe = surface_ucsi_hid_probe,
-+	.remove = surface_ucsi_hid_remove,
-+	.raw_event = surface_ucsi_hid_raw_event,
-+#ifdef CONFIG_PM
-+	.suspend = surface_ucsi_hid_suspend,
-+	.resume = surface_ucsi_hid_resume,
-+	.reset_resume = surface_ucsi_hid_reset_resume,
-+#endif
-+};
-+module_hid_driver(surface_ucsi_hid_driver);
-+
-+MODULE_AUTHOR("Jairo Valdivia <valdiviaprado.ing@gmail.com>");
-+MODULE_DESCRIPTION("Microsoft Surface UCSI-over-HID transport driver");
-+MODULE_LICENSE("GPL");
--- 
-2.56.1
-
-From 2704677f3652c69be4c1cc1cb1d6082b41cb3e5b Mon Sep 17 00:00:00 2001
+From 8fd75d04dd1ea11835592d329e7cca7b05fc0044 Mon Sep 17 00:00:00 2001
 From: Jairo Valdivia <valdiviaprado.ing@gmail.com>
 Date: Mon, 2 Nov 2026 08:46:50 -0700
 Subject: [PATCH] power: supply: surface_charger: Fix positive return value in
@@ -2432,7 +1847,7 @@ index e397a0c98..11e39bce9 100644
 -- 
 2.56.1
 
-From f4ce5aa2ab693eab36ae2eb169a6bb79a7d51b04 Mon Sep 17 00:00:00 2001
+From dc2e0c3f14119433f499f239209df197e1a76204 Mon Sep 17 00:00:00 2001
 From: Requiem <magnushegge@gmail.com>
 Date: Thu, 10 Dec 2026 04:01:13 +0100
 Subject: [PATCH] platform/surface: aggregator: Add fingerprint reader target
@@ -2515,7 +1930,7 @@ index d8dbef6b7..47663a78d 100644
 -- 
 2.56.1
 
-From c22c665f1fca504dad0a20be188494848a219608 Mon Sep 17 00:00:00 2001
+From c8337678d2b100289e1d6eee008555577d7b610f Mon Sep 17 00:00:00 2001
 From: Lars Schellhas van Kisfeld
  <lars.schellhas-van-kisfeld@schellhasconsulting.de>
 Date: Mon, 7 Dec 2026 16:37:40 +0100
@@ -2570,7 +1985,7 @@ index a3176c34d..286eb3f1f 100644
 -- 
 2.56.1
 
-From bbddea8445ce613452ca4664a1d1dd0282f03915 Mon Sep 17 00:00:00 2001
+From cae543b71d950ed8dd8b7173d3948df681a59bf6 Mon Sep 17 00:00:00 2001
 From: Lars Schellhas van Kisfeld
  <lars.schellhas-van-kisfeld@schellhasconsulting.de>
 Date: Mon, 7 Dec 2026 16:37:41 +0100
@@ -2633,7 +2048,7 @@ index 11e39bce9..fc0651828 100644
 -- 
 2.56.1
 
-From 04f45f5283cada83ec0753108165b7a5aa8676eb Mon Sep 17 00:00:00 2001
+From 7f793ebedbe7e5ad24bce18bec2b968b7f3485e7 Mon Sep 17 00:00:00 2001
 From: Lars Schellhas van Kisfeld
  <lars.schellhas-van-kisfeld@schellhasconsulting.de>
 Date: Mon, 7 Dec 2026 16:37:43 +0100
@@ -2755,7 +2170,7 @@ index fc0651828..ec29089ab 100644
 -- 
 2.56.1
 
-From 6d2f4a890a1a0c866bac94d765e436a7245374d9 Mon Sep 17 00:00:00 2001
+From b5a6f239b2145e71636e8ec47fade19c74499a58 Mon Sep 17 00:00:00 2001
 From: Lars Schellhas van Kisfeld
  <lars.schellhas-van-kisfeld@schellhasconsulting.de>
 Date: Mon, 7 Dec 2026 16:37:44 +0100
@@ -2809,7 +2224,7 @@ index fae51c6da..09276318c 100644
 -- 
 2.56.1
 
-From e5214647b182494381da55f6a5f17c2820c680ed Mon Sep 17 00:00:00 2001
+From addb9e9f6ddd16b798a4a8e9a7875193f150a307 Mon Sep 17 00:00:00 2001
 From: Lars Schellhas van Kisfeld
  <lars.schellhas-van-kisfeld@schellhasconsulting.de>
 Date: Tue, 8 Dec 2026 09:08:01 +0100
@@ -2918,7 +2333,7 @@ index 09276318c..946c62945 100644
 -- 
 2.56.1
 
-From dfea8212ccd4119596e3fe62a267e2b91ba34366 Mon Sep 17 00:00:00 2001
+From 56f674fba918a68cb9def6612172477f06a29db5 Mon Sep 17 00:00:00 2001
 From: Lars Schellhas van Kisfeld
  <lars.schellhas-van-kisfeld@schellhasconsulting.de>
 Date: Tue, 8 Dec 2026 09:08:09 +0100
@@ -3033,7 +2448,7 @@ index 286eb3f1f..278027e38 100644
 -- 
 2.56.1
 
-From 309ea39aae897a6dbb543973b3ee1cc9f5a8f4f9 Mon Sep 17 00:00:00 2001
+From 8b20470045a9950d435f1e6522142f7909788458 Mon Sep 17 00:00:00 2001
 From: Lars Schellhas van Kisfeld
  <lars.schellhas-van-kisfeld@schellhasconsulting.de>
 Date: Mon, 14 Dec 2026 09:13:30 +0100
@@ -3111,7 +2526,7 @@ index ec29089ab..f0126808d 100644
 -- 
 2.56.1
 
-From b0df0e57301e10d8895ba43f1ee2ad1d53699fdd Mon Sep 17 00:00:00 2001
+From 68bc10b5ef9ffbba46127d119093d78f103c7d07 Mon Sep 17 00:00:00 2001
 From: Lars Schellhas van Kisfeld
  <lars.schellhas-van-kisfeld@schellhasconsulting.de>
 Date: Mon, 14 Dec 2026 09:13:31 +0100
@@ -3214,7 +2629,7 @@ index 278027e38..55aebced4 100644
 -- 
 2.56.1
 
-From 61cea0131198a074e8e1466a6c18b5e8358fb773 Mon Sep 17 00:00:00 2001
+From 027df6308603c766cd6aa0cf8ad80fd0163396f0 Mon Sep 17 00:00:00 2001
 From: Emfox Zhou <emfox@debian.org>
 Date: Fri, 20 Nov 2026 22:51:16 +0800
 Subject: [PATCH] platform/surface: aggregator_registry: Add thermal sensors
@@ -3259,7 +2674,7 @@ index 946c62945..5355549ac 100644
 -- 
 2.56.1
 
-From 0db1a61951c2553ebe6783e264933004af53d8a6 Mon Sep 17 00:00:00 2001
+From 16b87c87862c747c0875d33518bbd99a51087a5d Mon Sep 17 00:00:00 2001
 From: Lars Schellhas van Kisfeld
  <lars.schellhas-van-kisfeld@schellhasconsulting.de>
 Date: Wed, 2 Dec 2026 12:52:37 +0100
@@ -3380,7 +2795,7 @@ index 5355549ac..1d6c95fcf 100644
 -- 
 2.56.1
 
-From 17f88da7a705c19c2df0682fbc8e76116a948af8 Mon Sep 17 00:00:00 2001
+From 31ef91cbce2dd2ccada3258185f6b759f6c687e1 Mon Sep 17 00:00:00 2001
 From: Lars Schellhas van Kisfeld
  <lars.schellhas-van-kisfeld@schellhasconsulting.de>
 Date: Tue, 8 Dec 2026 09:09:15 +0100
