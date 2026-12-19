@@ -3449,3 +3449,102 @@ index 1d6c95fcf..2ecf14ca3 100644
 -- 
 2.56.1
 
+From d7c86468ccb4bd8b548d33c13f82178865f43336 Mon Sep 17 00:00:00 2001
+From: Maximilian Luz <luzmaximilian@gmail.com>
+Date: Sat, 19 Dec 2026 17:30:45 +0100
+Subject: [PATCH] HID: Only assign HID_GROUP_SURFACE_UCSI to standalone UCSI
+ devices
+
+The UCSI PPM collection (Usage Page 0xFF00, Usage 0xF900) is not only
+exposed as standalone HID device via the Surface Aggregator Module, but
+can also be part of composite devices. On the Surface Book 2, it is the
+last of eleven application collections of the base's USB keyboard device
+(0003:045E:0922), next to keyboard, touchpad, and other collections.
+
+Assigning HID_GROUP_SURFACE_UCSI unconditionally overrides the
+multitouch group of that device. As a result, hid-multitouch no longer
+binds to it and ucsi_surface_hid takes over instead, leaving keyboard
+and touchpad without input devices.
+
+Fix this by only assigning HID_GROUP_SURFACE_UCSI if the UCSI collection
+is the only application collection of the device and no other group has
+been assigned. This is the case for all known SAM HID UCSI devices
+(e.g. Surface Book 3, Surface Laptop Studio, Surface Pro X).
+
+Fixes: 33622f402b5c ("HID: Assign HID_GROUP_SURFACE_UCSI to Microsoft Surface UCSI collections")
+Closes: https://github.com/linux-surface/linux-surface/issues/2461
+Signed-off-by: Maximilian Luz <luzmaximilian@gmail.com>
+Patchset: surface-sam
+---
+ drivers/hid/hid-core.c | 34 +++++++++++++++++++++++++++-------
+ include/linux/hid.h    |  2 ++
+ 2 files changed, 29 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/hid/hid-core.c b/drivers/hid/hid-core.c
+index fbccf905f..965b321aa 100644
+--- a/drivers/hid/hid-core.c
++++ b/drivers/hid/hid-core.c
+@@ -889,13 +889,21 @@ static void hid_scan_collection(struct hid_parser *parser, unsigned type)
+ 				parser->device->group =
+ 					HID_GROUP_VIVALDI;
+ 
+-	if (hid->vendor == USB_VENDOR_ID_MICROSOFT &&
+-	    type == HID_COLLECTION_APPLICATION &&
+-	    (parser->global.usage_page << 16) == HID_UP_MSVENDOR)
+-		for (i = 0; i < parser->local.usage_index; i++)
+-			if (parser->local.usage[i] ==
+-					(HID_UP_MSVENDOR | 0xf900))
+-				hid->group = HID_GROUP_SURFACE_UCSI;
++	if (type == HID_COLLECTION_APPLICATION) {
++		bool surface_ucsi = false;
++
++		if (hid->vendor == USB_VENDOR_ID_MICROSOFT &&
++		    (parser->global.usage_page << 16) == HID_UP_MSVENDOR)
++			for (i = 0; i < parser->local.usage_index; i++)
++				if (parser->local.usage[i] ==
++						(HID_UP_MSVENDOR | 0xf900))
++					surface_ucsi = true;
++
++		if (surface_ucsi)
++			parser->scan_flags |= HID_SCAN_FLAG_SURFACE_UCSI;
++		else
++			parser->scan_flags |= HID_SCAN_FLAG_OTHER_APPLICATION;
++	}
+ }
+ 
+ static int hid_scan_main(struct hid_parser *parser, struct hid_item *item)
+@@ -983,6 +991,18 @@ static int hid_scan_report(struct hid_device *hid)
+ 	    (hid->group == HID_GROUP_MULTITOUCH))
+ 		hid->group = HID_GROUP_MULTITOUCH_WIN_8;
+ 
++	/*
++	 * Only claim devices for the Surface UCSI driver if the UCSI PPM
++	 * collection is their sole application collection. Some devices embed
++	 * it in a composite device next to keyboard and touchpad collections
++	 * (e.g. the Surface Book 2 keyboard), which must stay with their
++	 * regular drivers.
++	 */
++	if ((parser->scan_flags & HID_SCAN_FLAG_SURFACE_UCSI) &&
++	    !(parser->scan_flags & HID_SCAN_FLAG_OTHER_APPLICATION) &&
++	    hid->group == HID_GROUP_GENERIC)
++		hid->group = HID_GROUP_SURFACE_UCSI;
++
+ 	/*
+ 	 * Vendor specific handlings
+ 	 */
+diff --git a/include/linux/hid.h b/include/linux/hid.h
+index a257e8e82..8f5d46d1f 100644
+--- a/include/linux/hid.h
++++ b/include/linux/hid.h
+@@ -785,6 +785,8 @@ static inline struct hid_battery *hid_get_battery(struct hid_device *hdev)
+ #define HID_SCAN_FLAG_MT_WIN_8			BIT(0)
+ #define HID_SCAN_FLAG_VENDOR_SPECIFIC		BIT(1)
+ #define HID_SCAN_FLAG_GD_POINTER		BIT(2)
++#define HID_SCAN_FLAG_SURFACE_UCSI		BIT(3)
++#define HID_SCAN_FLAG_OTHER_APPLICATION		BIT(4)
+ 
+ struct hid_parser {
+ 	struct hid_global     global;
+-- 
+2.56.1
+
