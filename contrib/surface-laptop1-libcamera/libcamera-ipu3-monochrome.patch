@@ -1,0 +1,812 @@
+diff --git a/include/libcamera/internal/pipeline_handler.h b/include/libcamera/internal/pipeline_handler.h
+index 6a018fe..347a5e8 100644
+--- a/include/libcamera/internal/pipeline_handler.h
++++ b/include/libcamera/internal/pipeline_handler.h
+@@ -90,6 +90,8 @@ protected:
+ 	void registerCamera(std::shared_ptr<Camera> camera);
+ 	void hotplugMediaDevice(std::shared_ptr<MediaDevice> media);
+ 	unsigned int useCount() const { return useCount_; }
++	bool lockMediaDevices();
++	void unlockMediaDevices();
+ 
+ 	virtual int queueRequestDevice(Camera *camera, Request *request) = 0;
+ 	virtual void stopDevice(Camera *camera) = 0;
+@@ -101,8 +103,6 @@ protected:
+ 	const unsigned int maxQueuedRequestsDevice_;
+ 
+ private:
+-	void unlockMediaDevices();
+-
+ 	void mediaDeviceDisconnected(std::shared_ptr<MediaDevice> media);
+ 	virtual void disconnect();
+ 
+diff --git a/src/libcamera/formats.cpp b/src/libcamera/formats.cpp
+index bfcdfc0..f24115a 100644
+--- a/src/libcamera/formats.cpp
++++ b/src/libcamera/formats.cpp
+@@ -526,6 +526,16 @@ const std::map<PixelFormat, PixelFormatInfo> pixelFormatInfo{
+ 		.pixelsPerGroup = 4,
+ 		.planes = {{ { 5, 1 }, { 0, 0 }, { 0, 0 } }},
+ 	} },
++	{ formats::R10_IPU3, {
++		.name = "R10_IPU3",
++		.format = formats::R10_IPU3,
++		.v4l2Formats = { V4L2PixelFormat(V4L2_PIX_FMT_IPU3_Y10), },
++		.bitsPerPixel = 10,
++		.colourEncoding = PixelFormatInfo::ColourEncodingRAW,
++		.packed = true,
++		.pixelsPerGroup = 25,
++		.planes = {{ { 32, 1 }, { 0, 0 }, { 0, 0 } }},
++	} },
+ 	{ formats::R12_CSI2P, {
+ 		.name = "R12_CSI2P",
+ 		.format = formats::R12_CSI2P,
+diff --git a/src/libcamera/formats.yaml b/src/libcamera/formats.yaml
+index 2d54d39..1e15bd2 100644
+--- a/src/libcamera/formats.yaml
++++ b/src/libcamera/formats.yaml
+@@ -181,6 +181,10 @@ formats:
+       fourcc: DRM_FORMAT_SBGGR14
+       mod: MIPI_FORMAT_MOD_CSI2_PACKED
+ 
++  - R10_IPU3:
++      fourcc: DRM_FORMAT_R10
++      mod: IPU3_FORMAT_MOD_PACKED
++
+   - SRGGB10_IPU3:
+       fourcc: DRM_FORMAT_SRGGB10
+       mod: IPU3_FORMAT_MOD_PACKED
+diff --git a/src/libcamera/pipeline/ipu3/cio2.cpp b/src/libcamera/pipeline/ipu3/cio2.cpp
+index 7481b26..c105fc1 100644
+--- a/src/libcamera/pipeline/ipu3/cio2.cpp
++++ b/src/libcamera/pipeline/ipu3/cio2.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "cio2.h"
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <limits>
+ 
+@@ -28,15 +29,24 @@ LOG_DECLARE_CATEGORY(IPU3)
+ 
+ namespace {
+ 
+-const std::map<uint32_t, PixelFormat> mbusCodesToPixelFormat = {
++const std::map<uint32_t, PixelFormat> bayerFormats = {
+ 	{ MEDIA_BUS_FMT_SBGGR10_1X10, formats::SBGGR10_IPU3 },
+ 	{ MEDIA_BUS_FMT_SGBRG10_1X10, formats::SGBRG10_IPU3 },
+ 	{ MEDIA_BUS_FMT_SGRBG10_1X10, formats::SGRBG10_IPU3 },
+ 	{ MEDIA_BUS_FMT_SRGGB10_1X10, formats::SRGGB10_IPU3 },
+ };
+ 
++const std::map<uint32_t, PixelFormat> monoFormats = {
++	{ MEDIA_BUS_FMT_Y10_1X10, formats::R10_IPU3 },
++};
++
+ } /* namespace */
+ 
++const std::map<uint32_t, PixelFormat> &CIO2Device::mediaBusFormats() const
++{
++	return monochrome_ ? monoFormats : bayerFormats;
++}
++
+ CIO2Device::CIO2Device()
+ {
+ }
+@@ -56,8 +66,8 @@ std::vector<PixelFormat> CIO2Device::formats() const
+ 
+ 	std::vector<PixelFormat> formats;
+ 	for (unsigned int code : sensor_->mbusCodes()) {
+-		auto it = mbusCodesToPixelFormat.find(code);
+-		if (it != mbusCodesToPixelFormat.end())
++		auto it = mediaBusFormats().find(code);
++		if (it != mediaBusFormats().end())
+ 			formats.push_back(it->second);
+ 	}
+ 
+@@ -82,7 +92,7 @@ std::vector<SizeRange> CIO2Device::sizes(const PixelFormat &format) const
+ 		return {};
+ 
+ 	std::vector<SizeRange> sizes;
+-	for (const auto &[code, pixelFormat] : mbusCodesToPixelFormat) {
++	for (const auto &[code, pixelFormat] : mediaBusFormats()) {
+ 		if (pixelFormat != format)
+ 			continue;
+ 
+@@ -149,10 +159,14 @@ int CIO2Device::init(std::shared_ptr<const MediaDevice> media, unsigned int inde
+ 	 * utils::set_overlap requires the ranges to be sorted, keep the
+ 	 * cio2Codes vector sorted in ascending order.
+ 	 */
+-	std::vector<unsigned int> cio2Codes = utils::map_keys(mbusCodesToPixelFormat);
++	const std::vector<unsigned int> bayerCodes = utils::map_keys(bayerFormats);
+ 	const std::vector<unsigned int> &sensorCodes = sensor_->mbusCodes();
+-	if (!utils::set_overlap(sensorCodes.begin(), sensorCodes.end(),
+-				cio2Codes.begin(), cio2Codes.end())) {
++	const bool hasBayer = utils::set_overlap(sensorCodes.begin(), sensorCodes.end(),
++						 bayerCodes.begin(), bayerCodes.end());
++	monochrome_ = !hasBayer &&
++		      std::binary_search(sensorCodes.begin(), sensorCodes.end(),
++					 MEDIA_BUS_FMT_Y10_1X10);
++	if (!hasBayer && !monochrome_) {
+ 		LOG(IPU3, Error)
+ 			<< "Sensor " << sensor_->entity()->name()
+ 			<< " has not format compatible with the IPU3";
+@@ -191,7 +205,7 @@ int CIO2Device::configure(const Size &size, const Transform &transform,
+ 	 * Apply the selected format to the sensor, the CSI-2 receiver and
+ 	 * the CIO2 output device.
+ 	 */
+-	std::vector<unsigned int> mbusCodes = utils::map_keys(mbusCodesToPixelFormat);
++	std::vector<unsigned int> mbusCodes = utils::map_keys(mediaBusFormats());
+ 	sensorFormat = getSensorFormat(mbusCodes, size);
+ 	ret = sensor_->setFormat(&sensorFormat, transform);
+ 	if (ret)
+@@ -201,8 +215,8 @@ int CIO2Device::configure(const Size &size, const Transform &transform,
+ 	if (ret)
+ 		return ret;
+ 
+-	const auto &itInfo = mbusCodesToPixelFormat.find(sensorFormat.code);
+-	if (itInfo == mbusCodesToPixelFormat.end())
++	const auto &itInfo = mediaBusFormats().find(sensorFormat.code);
++	if (itInfo == mediaBusFormats().end())
+ 		return -EINVAL;
+ 
+ 	outputFormat->fourcc = output_->toV4L2PixelFormat(itInfo->second);
+@@ -227,7 +241,7 @@ StreamConfiguration CIO2Device::generateConfiguration(Size size) const
+ 		size = sensor_->resolution();
+ 
+ 	/* Query the sensor static information for closest match. */
+-	std::vector<unsigned int> mbusCodes = utils::map_keys(mbusCodesToPixelFormat);
++	std::vector<unsigned int> mbusCodes = utils::map_keys(mediaBusFormats());
+ 	V4L2SubdeviceFormat sensorFormat = getSensorFormat(mbusCodes, size);
+ 	if (!sensorFormat.code) {
+ 		LOG(IPU3, Error) << "Sensor does not support mbus code";
+@@ -235,7 +249,7 @@ StreamConfiguration CIO2Device::generateConfiguration(Size size) const
+ 	}
+ 
+ 	cfg.size = sensorFormat.size;
+-	cfg.pixelFormat = mbusCodesToPixelFormat.at(sensorFormat.code);
++	cfg.pixelFormat = mediaBusFormats().at(sensorFormat.code);
+ 	cfg.bufferCount = kBufferCount;
+ 
+ 	return cfg;
+@@ -337,15 +351,18 @@ int CIO2Device::exportBuffers(unsigned int count,
+ 	return output_->exportBuffers(count, buffers);
+ }
+ 
+-int CIO2Device::start()
++int CIO2Device::start(bool enableFrameStart)
+ {
+ 	int ret = output_->exportBuffers(kBufferCount, &buffers_);
+ 	if (ret < 0)
+ 		return ret;
+ 
+ 	ret = output_->importBuffers(kBufferCount);
+-	if (ret)
++	if (ret) {
+ 		LOG(IPU3, Error) << "Failed to import CIO2 buffers";
++		freeBuffers();
++		return ret;
++	}
+ 
+ 	for (std::unique_ptr<FrameBuffer> &buffer : buffers_)
+ 		availableBuffers_.push(buffer.get());
+@@ -356,6 +373,9 @@ int CIO2Device::start()
+ 		return ret;
+ 	}
+ 
++	if (!enableFrameStart)
++		return 0;
++
+ 	ret = csi2_->setFrameStartEnabled(true);
+ 	if (ret) {
+ 		stop();
+@@ -394,8 +414,11 @@ FrameBuffer *CIO2Device::queueBuffer(FrameBuffer *rawBuffer)
+ 	}
+ 
+ 	int ret = output_->queueBuffer(buffer);
+-	if (ret)
++	if (ret) {
++		if (!rawBuffer)
++			availableBuffers_.push(buffer);
+ 		return nullptr;
++	}
+ 
+ 	return buffer;
+ }
+diff --git a/src/libcamera/pipeline/ipu3/cio2.h b/src/libcamera/pipeline/ipu3/cio2.h
+index 91651a1..1a5c647 100644
+--- a/src/libcamera/pipeline/ipu3/cio2.h
++++ b/src/libcamera/pipeline/ipu3/cio2.h
+@@ -7,6 +7,7 @@
+ 
+ #pragma once
+ 
++#include <map>
+ #include <memory>
+ #include <queue>
+ #include <vector>
+@@ -49,8 +50,9 @@ public:
+ 	V4L2SubdeviceFormat getSensorFormat(const std::vector<unsigned int> &mbusCodes,
+ 					    const Size &size) const;
+ 
+-	int start();
++	int start(bool enableFrameStart = true);
+ 	int stop();
++	bool isMonochrome() const { return monochrome_; }
+ 
+ 	CameraSensor *sensor() { return sensor_.get(); }
+ 	const CameraSensor *sensor() const { return sensor_.get(); }
+@@ -64,6 +66,9 @@ public:
+ 
+ private:
+ 	void freeBuffers();
++	const std::map<uint32_t, PixelFormat> &mediaBusFormats() const;
++
++	bool monochrome_ = false;
+ 
+ 	std::unique_ptr<CameraSensor> sensor_;
+ 	std::unique_ptr<V4L2Subdevice> csi2_;
+diff --git a/src/libcamera/pipeline/ipu3/ipu3.cpp b/src/libcamera/pipeline/ipu3/ipu3.cpp
+index 46af776..a29eb0b 100644
+--- a/src/libcamera/pipeline/ipu3/ipu3.cpp
++++ b/src/libcamera/pipeline/ipu3/ipu3.cpp
+@@ -38,6 +38,7 @@
+ #include "cio2.h"
+ #include "frames.h"
+ #include "imgu.h"
++#include "mono.h"
+ 
+ namespace libcamera {
+ 
+@@ -66,6 +67,7 @@ public:
+ 	void frameStart(uint32_t sequence);
+ 
+ 	CIO2Device cio2_;
++	std::unique_ptr<IPU3Monochrome> mono_;
+ 	ImgUDevice *imgu_;
+ 
+ 	Stream outStream_;
+@@ -192,6 +194,38 @@ CameraConfiguration::Status IPU3CameraConfiguration::validate()
+ 	if (orientation != requestedOrientation)
+ 		status = Adjusted;
+ 
++	if (data_->mono_) {
++		if (config_.size() != 1)
++			return Invalid;
++
++		StreamConfiguration &cfg = config_[0];
++		cio2Configuration_ = data_->cio2_.generateConfiguration(cfg.size);
++		if (!cio2Configuration_.pixelFormat.isValid())
++			cio2Configuration_ = data_->cio2_.generateConfiguration({});
++		if (!cio2Configuration_.pixelFormat.isValid())
++			return Invalid;
++
++		if (cfg.pixelFormat != formats::R8 && cfg.pixelFormat != formats::NV12) {
++			cfg.pixelFormat = formats::R8;
++			status = Adjusted;
++		}
++		if (cfg.size != cio2Configuration_.size)
++			status = Adjusted;
++		cfg.size = cio2Configuration_.size;
++		ColorSpace colorSpace = cfg.pixelFormat == formats::NV12
++					? ColorSpace::Sycc : ColorSpace::Raw;
++		if (cfg.colorSpace && cfg.colorSpace != colorSpace)
++			status = Adjusted;
++		cfg.colorSpace = colorSpace;
++		cfg.bufferCount = CIO2Device::kBufferCount;
++
++		const PixelFormatInfo &info = PixelFormatInfo::info(cfg.pixelFormat);
++		cfg.stride = info.stride(cfg.size.width, 0);
++		cfg.frameSize = info.frameSize(cfg.size);
++
++		return status;
++	}
++
+ 	/* Cap the number of entries to the available streams. */
+ 	if (config_.size() > kMaxStreams) {
+ 		config_.resize(kMaxStreams);
+@@ -399,6 +433,22 @@ PipelineHandlerIPU3::generateConfiguration(Camera *camera, std::span<const Strea
+ 	if (roles.empty())
+ 		return config;
+ 
++	if (data->mono_) {
++		if (roles.size() != 1 || roles[0] == StreamRole::Raw)
++			return {};
++
++		const auto sizes = data->cio2_.sizes(formats::R10_IPU3);
++		StreamFormats formats({ { formats::R8, sizes }, { formats::NV12, sizes } });
++		StreamConfiguration cfg(formats);
++		cfg.pixelFormat = formats::R8;
++		cfg.size = data->cio2_.sensor()->resolution();
++		config->addConfiguration(cfg);
++		if (config->validate() == CameraConfiguration::Invalid)
++			return {};
++
++		return config;
++	}
++
+ 	Size sensorResolution = data->cio2_.sensor()->resolution();
+ 	for (const StreamRole role : roles) {
+ 		std::map<PixelFormat, std::vector<SizeRange>> streamFormats;
+@@ -482,6 +532,9 @@ int PipelineHandlerIPU3::configure(Camera *camera, CameraConfiguration *c)
+ 	IPU3CameraConfiguration *config =
+ 		static_cast<IPU3CameraConfiguration *>(c);
+ 	IPU3CameraData *data = cameraData(camera);
++	if (data->mono_)
++		return data->mono_->configure(config->at(0), config->combinedTransform_);
++
+ 	Stream *outStream = &data->outStream_;
+ 	Stream *vfStream = &data->vfStream_;
+ 	CIO2Device *cio2 = &data->cio2_;
+@@ -637,6 +690,10 @@ int PipelineHandlerIPU3::exportFrameBuffers(Camera *camera, Stream *stream,
+ 					    std::vector<std::unique_ptr<FrameBuffer>> *buffers)
+ {
+ 	IPU3CameraData *data = cameraData(camera);
++	if (data->mono_)
++		return stream == data->mono_->stream()
++			       ? data->mono_->exportBuffers(buffers) : -EINVAL;
++
+ 	unsigned int count = stream->configuration().bufferCount;
+ 
+ 	if (stream == &data->outStream_)
+@@ -721,6 +778,9 @@ int PipelineHandlerIPU3::freeBuffers(Camera *camera)
+ int PipelineHandlerIPU3::start(Camera *camera, [[maybe_unused]] const ControlList *controls)
+ {
+ 	IPU3CameraData *data = cameraData(camera);
++	if (data->mono_)
++		return data->mono_->start();
++
+ 	CIO2Device *cio2 = &data->cio2_;
+ 	ImgUDevice *imgu = data->imgu_;
+ 	int ret;
+@@ -769,6 +829,11 @@ error:
+ void PipelineHandlerIPU3::stopDevice(Camera *camera)
+ {
+ 	IPU3CameraData *data = cameraData(camera);
++	if (data->mono_) {
++		data->mono_->stop();
++		return;
++	}
++
+ 	int ret = 0;
+ 
+ 	data->cancelPendingRequests();
+@@ -839,6 +904,11 @@ int PipelineHandlerIPU3::queueRequestDevice(Camera *camera, Request *request)
+ {
+ 	IPU3CameraData *data = cameraData(camera);
+ 
++	if (data->mono_) {
++		data->mono_->queueRequest(request);
++		return 0;
++	}
++
+ 	data->pendingRequests_.push(request);
+ 	data->queuePendingRequests();
+ 
+@@ -881,6 +951,13 @@ bool PipelineHandlerIPU3::match(DeviceEnumerator *enumerator)
+ 	if (!imguMediaDev_)
+ 		return false;
+ 
++	/* Enumeration changes media links and initializes sensor controls. */
++	if (!lockMediaDevices()) {
++		LOG(IPU3, Debug) << "IPU3 media devices are already in use";
++		return false;
++	}
++	utils::scope_exit unlock([this] { unlockMediaDevices(); });
++
+ 	/*
+ 	 * Disable all links that are enabled by default on CIO2, as camera
+ 	 * creation enables all valid links it finds.
+@@ -890,7 +967,7 @@ bool PipelineHandlerIPU3::match(DeviceEnumerator *enumerator)
+ 
+ 	ret = imguMediaDev_->disableLinks();
+ 	if (ret)
+-		return ret;
++		return false;
+ 
+ 	ret = registerCameras();
+ 
+@@ -1055,7 +1132,8 @@ int PipelineHandlerIPU3::registerCameras()
+ 	 * in a compatible format.
+ 	 */
+ 	unsigned int numCameras = 0;
+-	for (unsigned int id = 0; id < 4 && numCameras < 2; ++id) {
++	unsigned int numImgUs = 0;
++	for (unsigned int id = 0; id < 4; ++id) {
+ 		std::unique_ptr<IPU3CameraData> data =
+ 			std::make_unique<IPU3CameraData>(this);
+ 		std::set<Stream *> streams = {
+@@ -1069,6 +1147,19 @@ int PipelineHandlerIPU3::registerCameras()
+ 		if (ret)
+ 			continue;
+ 
++		if (cio2->isMonochrome()) {
++			data->mono_ = std::make_unique<IPU3Monochrome>(this, cio2);
++			data->properties_ = cio2->sensor()->properties();
++			const std::string &cameraId = cio2->sensor()->id();
++			std::set<Stream *> monoStreams{ data->mono_->stream() };
++			registerCamera(Camera::create(std::move(data), cameraId, monoStreams));
++			numCameras++;
++			continue;
++		}
++
++		if (numImgUs == 2)
++			continue;
++
+ 		ret = data->loadIPA();
+ 		if (ret)
+ 			continue;
+@@ -1106,7 +1197,7 @@ int PipelineHandlerIPU3::registerCameras()
+ 		 * only, and assign imgu0 to the first one and imgu1 to the
+ 		 * second.
+ 		 */
+-		data->imgu_ = numCameras ? &imgu1_ : &imgu0_;
++		data->imgu_ = numImgUs ? &imgu1_ : &imgu0_;
+ 
+ 		/*
+ 		 * Connect video devices' 'bufferReady' signals to their
+@@ -1143,6 +1234,7 @@ int PipelineHandlerIPU3::registerCameras()
+ 			<< cameraId << "\""
+ 			<< " connected to CSI-2 receiver " << id;
+ 
++		numImgUs++;
+ 		numCameras++;
+ 	}
+ 
+diff --git a/src/libcamera/pipeline/ipu3/meson.build b/src/libcamera/pipeline/ipu3/meson.build
+index f2904b4..8f87390 100644
+--- a/src/libcamera/pipeline/ipu3/meson.build
++++ b/src/libcamera/pipeline/ipu3/meson.build
+@@ -5,4 +5,5 @@ libcamera_internal_sources += files([
+     'frames.cpp',
+     'imgu.cpp',
+     'ipu3.cpp',
++    'mono.cpp',
+ ])
+diff --git a/src/libcamera/pipeline/ipu3/mono.cpp b/src/libcamera/pipeline/ipu3/mono.cpp
+new file mode 100644
+index 0000000..3271268
+--- /dev/null
++++ b/src/libcamera/pipeline/ipu3/mono.cpp
+@@ -0,0 +1,222 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Monochrome IPU3 capture without the ImgU
++ */
++
++#include "mono.h"
++
++#include <algorithm>
++#include <array>
++#include <optional>
++#include <errno.h>
++#include <stdint.h>
++#include <utility>
++
++#include <libcamera/base/memfd.h>
++
++#include <libcamera/control_ids.h>
++#include <libcamera/formats.h>
++#include <libcamera/request.h>
++
++#include "libcamera/internal/dma_buf_allocator.h"
++#include "libcamera/internal/framebuffer.h"
++#include "libcamera/internal/mapped_framebuffer.h"
++#include "libcamera/internal/pipeline_handler.h"
++#include "libcamera/internal/request.h"
++
++#include "cio2.h"
++
++namespace libcamera {
++
++IPU3Monochrome::IPU3Monochrome(PipelineHandler *pipe, CIO2Device *cio2)
++	: pipe_(pipe), cio2_(cio2)
++{
++	cio2_->bufferReady().connect(this, &IPU3Monochrome::bufferReady);
++}
++
++int IPU3Monochrome::configure(StreamConfiguration &config, Transform transform)
++{
++	V4L2DeviceFormat packed;
++	int ret = cio2_->configure(config.size, transform, &packed);
++	if (ret)
++		return ret;
++	if (packed.fourcc != V4L2PixelFormat(V4L2_PIX_FMT_IPU3_Y10) ||
++	    packed.size != config.size)
++		return -EINVAL;
++
++	packedStride_ = packed.planes[0].bpl;
++	config.setStream(&stream_);
++
++	return 0;
++}
++
++int IPU3Monochrome::exportBuffers(std::vector<std::unique_ptr<FrameBuffer>> *buffers)
++{
++	const StreamConfiguration &config = stream_.configuration();
++	if (config.pixelFormat == formats::NV12) {
++		unsigned int lumaSize = config.stride * config.size.height;
++		for (unsigned int i = 0; i < config.bufferCount; ++i) {
++			SharedFD fd(MemFd::create("ipu3-monochrome", config.frameSize,
++						  MemFd::Seal::Shrink | MemFd::Seal::Grow));
++			if (!fd.isValid()) {
++				buffers->clear();
++				return -ENOMEM;
++			}
++			const std::array<FrameBuffer::Plane, 2> planes = { {
++				{ fd, 0, lumaSize },
++				{ fd, lumaSize, config.frameSize - lumaSize },
++			} };
++			buffers->push_back(std::make_unique<FrameBuffer>(planes));
++		}
++		return config.bufferCount;
++	}
++
++	std::vector<std::unique_ptr<FrameBuffer>> exported;
++	int ret = cio2_->exportBuffers(stream_.configuration().bufferCount, &exported);
++	if (ret < 0)
++		return ret;
++
++	/*
++	 * The exported CIO2 buffers provide DMA-backed storage available to
++	 * unprivileged callers. They are separate from the CIO2 capture queue.
++	 * Expose only the area used by the unpacked monochrome stream.
++	 */
++	for (const auto &buffer : exported) {
++		const FrameBuffer::Plane &plane = buffer->planes().front();
++		unsigned int length = stream_.configuration().frameSize;
++		if (plane.length < length) {
++			buffers->clear();
++			return -ENOSPC;
++		}
++		buffers->push_back(std::make_unique<FrameBuffer>(
++			std::vector<FrameBuffer::Plane>{ { plane.fd, plane.offset, length } }));
++	}
++
++	return ret;
++}
++
++int IPU3Monochrome::start()
++{
++	return cio2_->start(false);
++}
++
++void IPU3Monochrome::stop()
++{
++	while (!pending_.empty()) {
++		Request *request = pending_.front();
++		pending_.pop();
++		cancelRequest(request);
++	}
++
++	cio2_->stop();
++	for (const auto &[buffer, request] : std::exchange(active_, {}))
++		cancelRequest(request);
++}
++
++void IPU3Monochrome::queueRequest(Request *request)
++{
++	pending_.push(request);
++	queuePendingRequests();
++}
++
++void IPU3Monochrome::queuePendingRequests()
++{
++	while (!pending_.empty() && active_.size() < CIO2Device::kBufferCount) {
++		Request *request = pending_.front();
++		pending_.pop();
++
++		FrameBuffer *raw = cio2_->queueBuffer(nullptr);
++		if (raw)
++			active_.emplace(raw, request);
++		else
++			cancelRequest(request);
++	}
++}
++
++void IPU3Monochrome::cancelRequest(Request *request)
++{
++	FrameBuffer *buffer = request->findBuffer(&stream_);
++	buffer->_d()->cancel();
++	pipe_->completeBuffer(request, buffer);
++	pipe_->completeRequest(request);
++}
++
++void IPU3Monochrome::bufferReady(FrameBuffer *input)
++{
++	auto entry = active_.extract(input);
++	if (entry.empty())
++		return;
++
++	Request *request = entry.mapped();
++	const FrameMetadata &source = input->metadata();
++	if (source.status == FrameMetadata::FrameCancelled) {
++		cancelRequest(request);
++		return;
++	}
++
++	FrameBuffer *output = request->findBuffer(&stream_);
++	FrameMetadata &metadata = output->_d()->metadata();
++	metadata.status = source.status;
++	metadata.sequence = source.sequence;
++	metadata.timestamp = source.timestamp;
++	bool valid = source.status == FrameMetadata::FrameSuccess && unpack(input, output);
++	if (source.status == FrameMetadata::FrameSuccess && !valid)
++		metadata.status = FrameMetadata::FrameError;
++	for (unsigned int i = 0; i < metadata.planes().size(); ++i)
++		metadata.planes()[i].bytesused = valid ? output->planes()[i].length : 0;
++
++	request->_d()->metadata().set(controls::SensorTimestamp, source.timestamp);
++	cio2_->tryReturnBuffer(input);
++	pipe_->completeBuffer(request, output);
++	pipe_->completeRequest(request);
++	queuePendingRequests();
++}
++
++bool IPU3Monochrome::unpack(const FrameBuffer *input, FrameBuffer *output) const
++{
++	const StreamConfiguration &config = stream_.configuration();
++	const unsigned int groups = (config.size.width + 24) / 25;
++	if (packedStride_ < groups * 32 ||
++	    input->metadata().planes()[0].bytesused < packedStride_ * config.size.height)
++		return false;
++
++	DmaSyncer syncInput(input->planes()[0].fd, DmaSyncer::SyncType::Read);
++	const bool nv12 = config.pixelFormat == formats::NV12;
++	if (output->planes().size() != (nv12 ? 2 : 1))
++		return false;
++
++	std::optional<DmaSyncer> syncOutput;
++	if (!nv12)
++		syncOutput.emplace(output->planes()[0].fd, DmaSyncer::SyncType::Write);
++	MappedFrameBuffer in(input, MappedFrameBuffer::MapFlag::Read);
++	MappedFrameBuffer out(output, MappedFrameBuffer::MapFlag::Write);
++	if (!in.isValid() || !out.isValid() ||
++	    in.planes()[0].size() < packedStride_ * config.size.height ||
++	    out.planes()[0].size() < config.stride * config.size.height)
++		return false;
++
++	if (nv12) {
++		unsigned int chromaSize = config.frameSize - config.stride * config.size.height;
++		if (out.planes()[1].size() < chromaSize)
++			return false;
++
++		/* Neutral chroma preserves the grayscale image in YUV clients. */
++		std::fill_n(out.planes()[1].data(), chromaSize, 128);
++	}
++
++	for (unsigned int y = 0; y < config.size.height; ++y) {
++		const uint8_t *src = in.planes()[0].data() + y * packedStride_;
++		uint8_t *dst = out.planes()[0].data() + y * config.stride;
++		for (unsigned int x = 0; x < config.size.width; ++x) {
++			/* 25 10-bit samples per 32-byte group. Keep the top eight bits. */
++			unsigned int bit = (x % 25) * 10 + 2;
++			unsigned int byte = (x / 25) * 32 + bit / 8;
++			uint16_t pair = src[byte] | (src[byte + 1] << 8);
++			dst[x] = pair >> (bit % 8);
++		}
++	}
++
++	return true;
++}
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/pipeline/ipu3/mono.h b/src/libcamera/pipeline/ipu3/mono.h
+new file mode 100644
+index 0000000..fcd497d
+--- /dev/null
++++ b/src/libcamera/pipeline/ipu3/mono.h
+@@ -0,0 +1,49 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Monochrome IPU3 capture without the ImgU
++ */
++#pragma once
++
++#include <map>
++#include <memory>
++#include <queue>
++#include <vector>
++
++#include <libcamera/stream.h>
++
++namespace libcamera {
++
++class CIO2Device;
++class FrameBuffer;
++class PipelineHandler;
++class Request;
++enum class Transform;
++
++class IPU3Monochrome
++{
++public:
++	IPU3Monochrome(PipelineHandler *pipe, CIO2Device *cio2);
++
++	Stream *stream() { return &stream_; }
++	int configure(StreamConfiguration &config, Transform transform);
++	int exportBuffers(std::vector<std::unique_ptr<FrameBuffer>> *buffers);
++
++	int start();
++	void stop();
++	void queueRequest(Request *request);
++
++private:
++	void queuePendingRequests();
++	void bufferReady(FrameBuffer *input);
++	void cancelRequest(Request *request);
++	bool unpack(const FrameBuffer *input, FrameBuffer *output) const;
++
++	PipelineHandler *pipe_;
++	CIO2Device *cio2_;
++	Stream stream_;
++	unsigned int packedStride_ = 0;
++	std::queue<Request *> pending_;
++	std::map<FrameBuffer *, Request *> active_;
++};
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/pipeline_handler.cpp b/src/libcamera/pipeline_handler.cpp
+index a803f62..ade71c2 100644
+--- a/src/libcamera/pipeline_handler.cpp
++++ b/src/libcamera/pipeline_handler.cpp
+@@ -170,14 +170,8 @@ PipelineHandler::acquireMediaDevice(DeviceEnumerator *enumerator,
+  */
+ bool PipelineHandler::acquire(Camera *camera)
+ {
+-	if (useCount_ == 0) {
+-		for (std::shared_ptr<MediaDevice> &media : mediaDevices_) {
+-			if (!media->lock()) {
+-				unlockMediaDevices();
+-				return false;
+-			}
+-		}
+-	}
++	if (useCount_ == 0 && !lockMediaDevices())
++		return false;
+ 
+ 	if (!acquireDevice(camera)) {
+ 		if (useCount_ == 0)
+@@ -261,6 +255,28 @@ void PipelineHandler::releaseDevice([[maybe_unused]] Camera *camera)
+ {
+ }
+ 
++/**
++ * \brief Lock the media devices for pipeline discovery or camera acquisition
++ * \return True if all media devices were locked, false otherwise
++ *
++ * The lock is process-wide. Match a successful call with unlockMediaDevices()
++ * before acquiring a camera through this pipeline handler.
++ */
++bool PipelineHandler::lockMediaDevices()
++{
++	for (const std::shared_ptr<MediaDevice> &media : mediaDevices_) {
++		if (!media->lock()) {
++			unlockMediaDevices();
++			return false;
++		}
++	}
++
++	return true;
++}
++
++/**
++ * \brief Release the media device locks held by this pipeline handler
++ */
+ void PipelineHandler::unlockMediaDevices()
+ {
+ 	for (std::shared_ptr<MediaDevice> &media : mediaDevices_)
+diff --git a/src/libcamera/v4l2_pixelformat.cpp b/src/libcamera/v4l2_pixelformat.cpp
+index e8b3eb9..54ed945 100644
+--- a/src/libcamera/v4l2_pixelformat.cpp
++++ b/src/libcamera/v4l2_pixelformat.cpp
+@@ -137,6 +137,8 @@ const std::map<V4L2PixelFormat, V4L2PixelFormat::Info> vpf2pf{
+ 		{ formats::R10, "10-bit Greyscale" } },
+ 	{ V4L2PixelFormat(V4L2_PIX_FMT_Y10P),
+ 		{ formats::R10_CSI2P, "10-bit Greyscale Packed" } },
++	{ V4L2PixelFormat(V4L2_PIX_FMT_IPU3_Y10),
++		{ formats::R10_IPU3, "10-bit Greyscale IPU3 Packed" } },
+ 	{ V4L2PixelFormat(V4L2_PIX_FMT_Y12),
+ 		{ formats::R12, "12-bit Greyscale" } },
+ 	{ V4L2PixelFormat(V4L2_PIX_FMT_Y12P),
