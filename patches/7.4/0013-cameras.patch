@@ -690,12 +690,11 @@ Experimental camera support for the Surface Pro 9.
 Link: https://github.com/linux-surface/linux-surface/pull/1867
 Patchset: cameras
 ---
- drivers/media/i2c/ov13858.c                   | 157 +++++++++++++++++-
- drivers/platform/x86/intel/int3472/discrete.c |  16 ++
- 2 files changed, 171 insertions(+), 2 deletions(-)
+ drivers/media/i2c/ov13858.c | 157 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 155 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/media/i2c/ov13858.c b/drivers/media/i2c/ov13858.c
-index f3f12e8f0..82cd7d7bd 100644
+index f3f12e8f0..e153e45e6 100644
 --- a/drivers/media/i2c/ov13858.c
 +++ b/drivers/media/i2c/ov13858.c
 @@ -2,6 +2,7 @@
@@ -713,7 +712,7 @@ index f3f12e8f0..82cd7d7bd 100644
 +// Or use standard names that might be more correct:
 +static const char * const ov13858_supply_names[] = {
 +	"avdd",    // Analog voltage
-+	"pwr1",    // Digital core voltage
++	"dvdd",    // Digital core voltage
 +};
 +
 +#define OV13858_NUM_SUPPLIES ARRAY_SIZE(ov13858_supply_names)
@@ -940,47 +939,6 @@ index f3f12e8f0..82cd7d7bd 100644
  		.acpi_match_table = ACPI_PTR(ov13858_acpi_ids),
  	},
  	.probe = ov13858_probe,
-diff --git a/drivers/platform/x86/intel/int3472/discrete.c b/drivers/platform/x86/intel/int3472/discrete.c
-index f14bee2b4..6d574b36d 100644
---- a/drivers/platform/x86/intel/int3472/discrete.c
-+++ b/drivers/platform/x86/intel/int3472/discrete.c
-@@ -287,6 +287,10 @@ static void int3472_get_con_id_and_polarity(struct int3472_discrete_device *int3
- 		/* Powering up the sensor through the handshake pin takes up to 200 ms */
- 		*enable_time_us = 200 * USEC_PER_MSEC;
- 		break;
-+	case 0x08:  /* Surface Pro 9 - additional power rail */
-+		*con_id = "pwr1";
-+		*gpio_flags = GPIO_ACTIVE_HIGH;
-+		break;
- 	default:
- 		*con_id = "unknown";
- 		*gpio_flags = GPIO_ACTIVE_HIGH;
-@@ -404,6 +408,7 @@ static int skl_int3472_handle_gpio_resources(struct acpi_resource *ares,
- 	case INT3472_GPIO_TYPE_POWER1:
- 	case INT3472_GPIO_TYPE_DOVDD:
- 	case INT3472_GPIO_TYPE_HANDSHAKE:
-+	case 0x08:  /* Surface Pro 9 power rail */
- 		gpio = skl_int3472_gpiod_get_from_temp_lookup(int3472, agpio, con_id, gpio_flags);
- 		if (IS_ERR(gpio))
- 			return dev_err_probe(int3472->dev, PTR_ERR(gpio),
-@@ -438,6 +443,17 @@ static int skl_int3472_handle_gpio_resources(struct acpi_resource *ares,
- 					      "Failed to register regulator\n");
- 
- 			break;
-+		case 0x08:  /* Surface Pro 9 - treat as power*/
-+		    dev_info(int3472->dev, "GPIO type 0x%02x detected on pin 0x%02x\n", type, agpio->pin_table[0]);
-+		    dev_info(int3472->dev, "  con_id=%s, flags=0x%lx\n", con_id, gpio_flags);
-+		    ret = skl_int3472_register_regulator(int3472, gpio,
-+			 GPIO_REGULATOR_ENABLE_TIME,
-+			 con_id, NULL);
-+		    dev_info(int3472->dev, "  register_regulator returned: %d\n", ret);
-+		    if (ret) {
-+			dev_err(int3472->dev, "Failed to register type 0x%02x: %d\n", type, ret);
-+		    }
-+		    break;
- 		default: /* Never reached */
- 			ret = -EINVAL;
- 			break;
 -- 
 2.56.1
 
