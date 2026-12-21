@@ -1,0 +1,391 @@
+From d333e539ec562beb1be2b4d80c9c82f2008acc8a Mon Sep 17 00:00:00 2001
+From: Maximilian Luz <luzmaximilian@gmail.com>
+Date: Sun, 12 Mar 2023 01:41:57 +0100
+Subject: [PATCH 1/4] platform/surface: gpe: Add support for Surface Pro 9
+
+Add the lid GPE used by the Surface Pro 9.
+
+Signed-off-by: Maximilian Luz <luzmaximilian@gmail.com>
+Patchset: surface-gpe
+---
+ drivers/platform/surface/surface_gpe.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/drivers/platform/surface/surface_gpe.c b/drivers/platform/surface/surface_gpe.c
+index 60c19283c..8d8be26e7 100644
+--- a/drivers/platform/surface/surface_gpe.c
++++ b/drivers/platform/surface/surface_gpe.c
+@@ -42,6 +42,11 @@ static const struct property_entry lid_device_props_l4F[] = {
+ 	{},
+ };
+ 
++static const struct property_entry lid_device_props_l52[] = {
++	PROPERTY_ENTRY_U32("gpe", 0x52),
++	{},
++};
++
+ static const struct property_entry lid_device_props_l57[] = {
+ 	PROPERTY_ENTRY_U32("gpe", 0x57),
+ 	{},
+@@ -108,6 +113,18 @@ static const struct dmi_system_id dmi_lid_device_table[] = {
+ 		},
+ 		.driver_data = (void *)lid_device_props_l4B,
+ 	},
++	{
++		/*
++		 * We match for SKU here due to product name clash with the ARM
++		 * version.
++		 */
++		.ident = "Surface Pro 9",
++		.matches = {
++			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Microsoft Corporation"),
++			DMI_EXACT_MATCH(DMI_PRODUCT_SKU, "Surface_Pro_9_2038"),
++		},
++		.driver_data = (void *)lid_device_props_l52,
++	},
+ 	{
+ 		.ident = "Surface Book 1",
+ 		.matches = {
+-- 
+2.56.1
+
+From c2374811a57d824ea6c9e62d377b5fde9bf8682c Mon Sep 17 00:00:00 2001
+From: Londo Spark <ridecar2@gmail.com>
+Date: Tue, 15 Dec 2026 05:35:33 +0000
+Subject: [PATCH 2/4] platform/surface: gpe: Add support for Surface Pro 7+
+
+Add the lid GPE used by the Surface Pro 7+ (Tiger Lake). The device
+exercises GPE 0x4B for lid transitions (the existing l4B property set);
+without an entry surface_gpe exits with "no compatible Microsoft Surface
+device found" and opening the Type Cover folio cannot wake the machine
+from s2idle.
+
+GPE 0x4B was identified from the ACPI DSDT and confirmed by watching
+/sys/firmware/acpi/interrupts/gpe4B across a lid close/open cycle.
+
+Tested on Surface Pro 7+ (Surface_Pro_7+_1960) with linux-surface
+7.3.6-arch1-1-surface: the module loads and binds instead of failing
+with -ENODEV.
+
+Link: https://github.com/linux-surface/surface-gpe/issues/8
+Signed-off-by: Gareth Hubball <ridecar2@gmail.com>
+Patchset: surface-gpe
+---
+ drivers/platform/surface/surface_gpe.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/platform/surface/surface_gpe.c b/drivers/platform/surface/surface_gpe.c
+index 8d8be26e7..8b6a913d8 100644
+--- a/drivers/platform/surface/surface_gpe.c
++++ b/drivers/platform/surface/surface_gpe.c
+@@ -105,6 +105,14 @@ static const struct dmi_system_id dmi_lid_device_table[] = {
+ 		},
+ 		.driver_data = (void *)lid_device_props_l4D,
+ 	},
++	{
++		.ident = "Surface Pro 7+",
++		.matches = {
++			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Microsoft Corporation"),
++			DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "Surface Pro 7+"),
++		},
++		.driver_data = (void *)lid_device_props_l4B,
++	},
+ 	{
+ 		.ident = "Surface Pro 8",
+ 		.matches = {
+-- 
+2.56.1
+
+From 3123ab1e33a99ea1215894c6b41ac419faeb1ad1 Mon Sep 17 00:00:00 2001
+From: Danylo Dermenzhy <dvaderfun@gmail.com>
+Date: Tue, 20 Oct 2026 17:05:02 -0400
+Subject: [PATCH 3/4] platform/surface: Add driver for Surface GPU power
+ controller
+
+Surface Laptop Studio devices with a discrete NVIDIA GPU have an ACPI
+"Surface IHV GPU Power Controller" device (MSHW0216). On Windows, a
+Microsoft driver activates it via _DSM function 7. On Linux nothing does,
+and while it is inactive, the power resource of the dGPU sends NVIDIA
+D-notify 0xD5 to the GPU on every D3cold exit. This locks the GPU to a
+10 W power limit after its first runtime suspend.
+
+Activate the controller on probe and on resume. This sends D-notify 0xD1
+(no limit) once and stops the 0xD5 notifications. Activation also turns
+off Dynamic Boost in the NVPCF parameters reported to the GPU driver, so
+re-enable it via _DSM function 1, which is the firmware default.
+
+Tested on a Surface Laptop Studio (RTX A2000 Laptop GPU): the GPU keeps
+its 35 W rated limit across runtime suspend, s2idle, AC and battery,
+instead of dropping to 10 W.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Danylo Dermenzhy <dvaderfun@gmail.com>
+Patchset: surface-gpe
+---
+ drivers/platform/surface/Kconfig             |  15 ++
+ drivers/platform/surface/Makefile            |   1 +
+ drivers/platform/surface/surface_gpu_power.c | 180 +++++++++++++++++++
+ 3 files changed, 196 insertions(+)
+ create mode 100644 drivers/platform/surface/surface_gpu_power.c
+
+diff --git a/drivers/platform/surface/Kconfig b/drivers/platform/surface/Kconfig
+index 2075e3852..f1adf0379 100644
+--- a/drivers/platform/surface/Kconfig
++++ b/drivers/platform/surface/Kconfig
+@@ -186,6 +186,21 @@ config SURFACE_GPE
+ 	  accordingly. It is required on those devices to allow wake-ups from
+ 	  suspend by opening the lid.
+ 
++config SURFACE_GPU_POWER
++	tristate "Surface GPU Power Controller Driver"
++	depends on ACPI
++	help
++	  Driver for the GPU power controller (MSHW0216) found on Microsoft
++	  Surface Laptop Studio devices with a discrete NVIDIA GPU.
++
++	  Without this driver, the firmware limits the discrete GPU to 10 W
++	  once it has been runtime-suspended (D3cold). The driver activates
++	  the controller, like Windows does, which removes this limit and
++	  enables NVIDIA Dynamic Boost.
++
++	  Select M or Y here, if you want full discrete GPU performance on
++	  the Surface Laptop Studio.
++
+ config SURFACE_HOTPLUG
+ 	tristate "Surface Hot-Plug Driver"
+ 	depends on ACPI
+diff --git a/drivers/platform/surface/Makefile b/drivers/platform/surface/Makefile
+index 7efcd0cdb..de40a819e 100644
+--- a/drivers/platform/surface/Makefile
++++ b/drivers/platform/surface/Makefile
+@@ -15,6 +15,7 @@ obj-$(CONFIG_SURFACE_AGGREGATOR_TABLET_SWITCH) += surface_aggregator_tabletsw.o
+ obj-$(CONFIG_SURFACE_BOOK1_DGPU_SWITCH) += surfacebook1_dgpu_switch.o
+ obj-$(CONFIG_SURFACE_DTX)		+= surface_dtx.o
+ obj-$(CONFIG_SURFACE_GPE)		+= surface_gpe.o
++obj-$(CONFIG_SURFACE_GPU_POWER)	+= surface_gpu_power.o
+ obj-$(CONFIG_SURFACE_HOTPLUG)		+= surface_hotplug.o
+ obj-$(CONFIG_SURFACE_PLATFORM_PROFILE)	+= surface_platform_profile.o
+ obj-$(CONFIG_SURFACE_PRO3_BUTTON)	+= surfacepro3_button.o
+diff --git a/drivers/platform/surface/surface_gpu_power.c b/drivers/platform/surface/surface_gpu_power.c
+new file mode 100644
+index 000000000..614f4cba1
+--- /dev/null
++++ b/drivers/platform/surface/surface_gpu_power.c
+@@ -0,0 +1,180 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Surface GPU power controller driver.
++ *
++ * Surface Laptop Studio devices with a discrete NVIDIA GPU have an ACPI
++ * "Surface IHV GPU Power Controller" device (MSHW0216). Its _DSM state
++ * defaults to inactive, and while inactive the dGPU power resource sends
++ * NVIDIA D-notify level D5 to the GPU on every power-on, i.e. after every
++ * D3cold exit. This locks the GPU at a 10 W power limit. Windows avoids this
++ * by activating the controller, which sends D1 (no restriction) instead and
++ * prevents further D5 notifications. Do the same here.
++ *
++ * Activating the controller also disables Dynamic Boost in the NVPCF
++ * parameters reported to the GPU driver, so re-enable it afterwards.
++ *
++ * Copyright (C) 2026 Danylo Dermenzhy <dvaderfun@gmail.com>
++ */
++
++#include <linux/acpi.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/pm.h>
++#include <linux/unaligned.h>
++
++/* a99df1bb-b888-42b7-9ced-12810bfe9d90 */
++static const guid_t sgpc_dsm_guid =
++	GUID_INIT(0xa99df1bb, 0xb888, 0x42b7, 0x9c, 0xed, 0x12, 0x81, 0x0b, 0xfe, 0x9d, 0x90);
++
++#define SGPC_DSM_REVISION		0
++
++enum sgpc_dsm_fn {
++	SGPC_DSM_FN_SET_BOOST		= 0x01,
++	SGPC_DSM_FN_GET_SPEC		= 0x05,
++	SGPC_DSM_FN_SET_STATE		= 0x07,
++};
++
++enum sgpc_state {
++	SGPC_STATE_INACTIVE		= 0,
++	SGPC_STATE_ACTIVE		= 1,
++};
++
++static void sgpc_log_spec(struct device *dev)
++{
++	acpi_handle handle = ACPI_HANDLE(dev);
++	union acpi_object *result;
++	const u8 *buf;
++
++	result = acpi_evaluate_dsm_typed(handle, &sgpc_dsm_guid, SGPC_DSM_REVISION,
++					 SGPC_DSM_FN_GET_SPEC, NULL, ACPI_TYPE_BUFFER);
++	if (!result) {
++		dev_warn(dev, "failed to get GPU power specification\n");
++		return;
++	}
++
++	if (result->buffer.length < 4 * sizeof(u32)) {
++		dev_warn(dev, "unexpected GPU power specification length: %u\n",
++			 result->buffer.length);
++		goto out;
++	}
++
++	/* Layout: AC rated, AC max, DC rated, DC max; in watts. */
++	buf = result->buffer.pointer;
++	dev_info(dev, "GPU power specification: AC %u W (max %u W), DC %u W (max %u W)\n",
++		 get_unaligned_le32(buf), get_unaligned_le32(buf + 4),
++		 get_unaligned_le32(buf + 8), get_unaligned_le32(buf + 12));
++out:
++	ACPI_FREE(result);
++}
++
++static int sgpc_dsm_set(struct device *dev, enum sgpc_dsm_fn fn, u64 value)
++{
++	acpi_handle handle = ACPI_HANDLE(dev);
++	union acpi_object *result;
++	union acpi_object param;
++	int status = 0;
++
++	param.type = ACPI_TYPE_INTEGER;
++	param.integer.value = value;
++
++	result = acpi_evaluate_dsm_typed(handle, &sgpc_dsm_guid, SGPC_DSM_REVISION,
++					 fn, &param, ACPI_TYPE_INTEGER);
++	if (!result)
++		return -EIO;
++
++	if (result->integer.value != 0)
++		status = -EIO;
++
++	ACPI_FREE(result);
++	return status;
++}
++
++static int sgpc_set_state(struct device *dev, enum sgpc_state state)
++{
++	int status;
++
++	status = sgpc_dsm_set(dev, SGPC_DSM_FN_SET_STATE, state);
++	if (status)
++		dev_err(dev, "failed to set controller state to %d\n", state);
++
++	return status;
++}
++
++static int sgpc_activate(struct device *dev)
++{
++	acpi_handle handle = ACPI_HANDLE(dev);
++	int status;
++
++	status = sgpc_set_state(dev, SGPC_STATE_ACTIVE);
++	if (status)
++		return status;
++
++	/* Boost control only takes effect while the controller is active. */
++	if (acpi_check_dsm(handle, &sgpc_dsm_guid, SGPC_DSM_REVISION,
++			   BIT(SGPC_DSM_FN_SET_BOOST)) &&
++	    sgpc_dsm_set(dev, SGPC_DSM_FN_SET_BOOST, 1))
++		dev_warn(dev, "failed to enable Dynamic Boost\n");
++
++	return 0;
++}
++
++static int surface_gpu_power_probe(struct platform_device *pdev)
++{
++	acpi_handle handle = ACPI_HANDLE(&pdev->dev);
++	int status;
++
++	if (!acpi_check_dsm(handle, &sgpc_dsm_guid, SGPC_DSM_REVISION,
++			    BIT(SGPC_DSM_FN_SET_STATE)))
++		return -ENODEV;
++
++	if (acpi_check_dsm(handle, &sgpc_dsm_guid, SGPC_DSM_REVISION,
++			   BIT(SGPC_DSM_FN_GET_SPEC)))
++		sgpc_log_spec(&pdev->dev);
++
++	status = sgpc_activate(&pdev->dev);
++	if (status)
++		return status;
++
++	dev_dbg(&pdev->dev, "GPU power controller activated\n");
++	return 0;
++}
++
++static void surface_gpu_power_remove(struct platform_device *pdev)
++{
++	/* Restore the firmware default. Note: This re-applies the 10 W limit. */
++	sgpc_set_state(&pdev->dev, SGPC_STATE_INACTIVE);
++}
++
++static int surface_gpu_power_resume(struct device *dev)
++{
++	/*
++	 * The state is kept in ACPI namespace and survives s2idle, but make
++	 * sure it is still active in case firmware re-initialized it.
++	 */
++	return sgpc_activate(dev);
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(surface_gpu_power_pm_ops, NULL, surface_gpu_power_resume);
++
++static const struct acpi_device_id surface_gpu_power_acpi_match[] = {
++	{ "MSHW0216", 0 },
++	{ },
++};
++MODULE_DEVICE_TABLE(acpi, surface_gpu_power_acpi_match);
++
++static struct platform_driver surface_gpu_power_driver = {
++	.probe = surface_gpu_power_probe,
++	.remove = surface_gpu_power_remove,
++	.driver = {
++		.name = "surface_gpu_power",
++		.acpi_match_table = surface_gpu_power_acpi_match,
++		.pm = pm_sleep_ptr(&surface_gpu_power_pm_ops),
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
++	},
++};
++module_platform_driver(surface_gpu_power_driver);
++
++MODULE_AUTHOR("Danylo Dermenzhy <dvaderfun@gmail.com>");
++MODULE_DESCRIPTION("GPU Power Controller Driver for Surface Laptop Studio Devices");
++MODULE_LICENSE("GPL");
+-- 
+2.56.1
+
+From b990f96d46efa7ec58fca6b0279d5fe7fcf38c55 Mon Sep 17 00:00:00 2001
+From: Noah Meyerhans <nmeyerhans@linux.microsoft.com>
+Date: Thu, 17 Sep 2026 14:14:39 -0400
+Subject: [PATCH 4/4] platform/surface: gpe: Add support for Surface Laptop 5
+ for Business
+
+Signed-off-by: Noah Meyerhans <nmeyerhans@linux.microsoft.com>
+Patchset: surface-gpe
+---
+ drivers/platform/surface/surface_gpe.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/platform/surface/surface_gpe.c b/drivers/platform/surface/surface_gpe.c
+index 8b6a913d8..e2d4be89b 100644
+--- a/drivers/platform/surface/surface_gpe.c
++++ b/drivers/platform/surface/surface_gpe.c
+@@ -57,6 +57,14 @@ static const struct property_entry lid_device_props_l57[] = {
+  *       still fits.
+  */
+ static const struct dmi_system_id dmi_lid_device_table[] = {
++	{
++		.ident = "Surface Laptop 5",
++		.matches = {
++			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Microsoft Corporation"),
++			DMI_EXACT_MATCH(DMI_PRODUCT_SKU, "Surface_Laptop_5_for_Business_1979"),
++		},
++		.driver_data = (void *)lid_device_props_l52,
++	},
+ 	{
+ 		.ident = "Surface Pro 4",
+ 		.matches = {
+-- 
+2.56.1
+
