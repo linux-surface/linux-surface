@@ -1,0 +1,2867 @@
+From 5393a4fbe1ebfb7eb323c8e5bcf917e00b1814be Mon Sep 17 00:00:00 2001
+From: Maximilian Luz <luzmaximilian@gmail.com>
+Date: Fri, 17 Jun 2022 02:14:00 +0200
+Subject: [PATCH 01/30] rtc: Add basic support for RTC via Surface System
+ Aggregator Module
+
+Signed-off-by: Maximilian Luz <luzmaximilian@gmail.com>
+Patchset: surface-sam
+---
+ drivers/rtc/Kconfig       |   7 +++
+ drivers/rtc/Makefile      |   1 +
+ drivers/rtc/rtc-surface.c | 129 ++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 137 insertions(+)
+ create mode 100644 drivers/rtc/rtc-surface.c
+
+diff --git a/drivers/rtc/Kconfig b/drivers/rtc/Kconfig
+index 73ec9230e..138ce9896 100644
+--- a/drivers/rtc/Kconfig
++++ b/drivers/rtc/Kconfig
+@@ -1451,6 +1451,13 @@ config RTC_DRV_NTXEC
+ 	  embedded controller found in certain e-book readers designed by the
+ 	  original design manufacturer Netronix.
+ 
++config RTC_DRV_SURFACE
++	tristate "Microsoft Surface Aggregator RTC"
++	depends on SURFACE_AGGREGATOR
++	depends on SURFACE_AGGREGATOR_BUS
++	help
++	  TODO
++
+ comment "on-CPU RTC drivers"
+ 
+ config RTC_DRV_ASM9260
+diff --git a/drivers/rtc/Makefile b/drivers/rtc/Makefile
+index 46f1a0fc2..f86e827c1 100644
+--- a/drivers/rtc/Makefile
++++ b/drivers/rtc/Makefile
+@@ -186,6 +186,7 @@ obj-$(CONFIG_RTC_DRV_SUN4V)	+= rtc-sun4v.o
+ obj-$(CONFIG_RTC_DRV_SUN6I)	+= rtc-sun6i.o
+ obj-$(CONFIG_RTC_DRV_SUNPLUS)	+= rtc-sunplus.o
+ obj-$(CONFIG_RTC_DRV_SUNXI)	+= rtc-sunxi.o
++obj-$(CONFIG_RTC_DRV_SURFACE)	+= rtc-surface.o
+ obj-$(CONFIG_RTC_DRV_TEGRA)	+= rtc-tegra.o
+ obj-$(CONFIG_RTC_DRV_TEST)	+= rtc-test.o
+ obj-$(CONFIG_RTC_DRV_TI_K3)	+= rtc-ti-k3.o
+diff --git a/drivers/rtc/rtc-surface.c b/drivers/rtc/rtc-surface.c
+new file mode 100644
+index 000000000..f6c17c4e9
+--- /dev/null
++++ b/drivers/rtc/rtc-surface.c
+@@ -0,0 +1,129 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * AC driver for 7th-generation Microsoft Surface devices via Surface System
++ * Aggregator Module (SSAM).
++ *
++ * Copyright (C) 2019-2021 Maximilian Luz <luzmaximilian@gmail.com>
++ */
++
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/rtc.h>
++#include <linux/slab.h>
++#include <linux/types.h>
++
++#include <linux/surface_aggregator/device.h>
++
++struct surface_rtc {
++	struct ssam_device *sdev;
++	struct rtc_device *rtc;
++};
++
++SSAM_DEFINE_SYNC_REQUEST_R(__ssam_rtc_get_unix_time, __le32, {
++	.target_category = SSAM_SSH_TC_SAM,
++	.target_id       = SSAM_SSH_TID_SAM,
++	.instance_id     = 0x00,
++	.command_id      = 0x10,
++});
++
++SSAM_DEFINE_SYNC_REQUEST_W(__ssam_rtc_set_unix_time, __le32, {
++	.target_category = SSAM_SSH_TC_SAM,
++	.target_id       = SSAM_SSH_TID_SAM,
++	.instance_id     = 0x00,
++	.command_id      = 0x0f,
++});
++
++static int ssam_rtc_get_unix_time(struct surface_rtc *srtc, u32 *time)
++{
++	__le32 time_le;
++	int status;
++
++	status = __ssam_rtc_get_unix_time(srtc->sdev->ctrl, &time_le);
++	if (status)
++		return status;
++
++	*time = le32_to_cpu(time_le);
++	return 0;
++}
++
++static int ssam_rtc_set_unix_time(struct surface_rtc *srtc, u32 time)
++{
++	__le32 time_le = cpu_to_le32(time);
++
++	return __ssam_rtc_set_unix_time(srtc->sdev->ctrl, &time_le);
++}
++
++static int surface_rtc_read_time(struct device *dev, struct rtc_time *tm)
++{
++	struct surface_rtc *srtc = dev_get_drvdata(dev);
++	int status;
++	u32 time;
++
++	status = ssam_rtc_get_unix_time(srtc, &time);
++	if (status)
++		return status;
++
++	rtc_time64_to_tm(time, tm);
++	return 0;
++}
++
++static int surface_rtc_set_time(struct device *dev, struct rtc_time *tm)
++{
++	struct surface_rtc *srtc = dev_get_drvdata(dev);
++	time64_t time = rtc_tm_to_time64(tm);
++
++	return ssam_rtc_set_unix_time(srtc, (u32)time);
++}
++
++static const struct rtc_class_ops surface_rtc_ops = {
++	.read_time = surface_rtc_read_time,
++	.set_time = surface_rtc_set_time,
++};
++
++static int surface_rtc_probe(struct ssam_device *sdev)
++{
++	struct surface_rtc *srtc;
++
++	srtc = devm_kzalloc(&sdev->dev, sizeof(*srtc), GFP_KERNEL);
++	if (!srtc)
++		return -ENOMEM;
++
++	srtc->sdev = sdev;
++
++	srtc->rtc = devm_rtc_allocate_device(&sdev->dev);
++	if (IS_ERR(srtc->rtc))
++		return PTR_ERR(srtc->rtc);
++
++	srtc->rtc->ops = &surface_rtc_ops;
++	srtc->rtc->range_max = U32_MAX;
++
++	ssam_device_set_drvdata(sdev, srtc);
++
++	return devm_rtc_register_device(srtc->rtc);
++}
++
++static void surface_rtc_remove(struct ssam_device *sdev)
++{
++	/* Device-managed allocations take care of everything... */
++}
++
++static const struct ssam_device_id surface_rtc_match[] = {
++	{ SSAM_SDEV(SAM, SAM, 0x00, 0x00) },
++	{ },
++};
++MODULE_DEVICE_TABLE(ssam, surface_rtc_match);
++
++static struct ssam_device_driver surface_rtc_driver = {
++	.probe = surface_rtc_probe,
++	.remove = surface_rtc_remove,
++	.match_table = surface_rtc_match,
++	.driver = {
++		.name = "surface_rtc",
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
++	},
++};
++module_ssam_device_driver(surface_rtc_driver);
++
++MODULE_AUTHOR("Maximilian Luz <luzmaximilian@gmail.com>");
++MODULE_DESCRIPTION("RTC driver for Surface System Aggregator Module");
++MODULE_LICENSE("GPL");
+-- 
+2.56.1
+
+From 97b5a565aa50b638cc3f6fc35b8506c57db1eb52 Mon Sep 17 00:00:00 2001
+From: Maximilian Luz <luzmaximilian@gmail.com>
+Date: Sun, 20 Apr 2025 01:05:14 +0200
+Subject: [PATCH 02/30] platform/surface: aggregator_registry: Add Surface
+ Laptop 7 (ACPI)
+
+Patchset: surface-sam
+---
+ drivers/platform/surface/surface_aggregator_registry.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/drivers/platform/surface/surface_aggregator_registry.c b/drivers/platform/surface/surface_aggregator_registry.c
+index cf3ae252b..86799012d 100644
+--- a/drivers/platform/surface/surface_aggregator_registry.c
++++ b/drivers/platform/surface/surface_aggregator_registry.c
+@@ -488,6 +488,9 @@ static const struct acpi_device_id ssam_platform_hub_acpi_match[] = {
+ 	/* Surface Laptop 6 */
+ 	{ "MSHW0530", (unsigned long)ssam_node_group_sl6 },
+ 
++	/* Surface Laptop 7 */
++	{ "MSHW0551", (unsigned long)ssam_node_group_sl7 },
++
+ 	/* Surface Laptop Go 1 */
+ 	{ "MSHW0118", (unsigned long)ssam_node_group_slg1 },
+ 
+-- 
+2.56.1
+
+From 18c09952259577a705000de85a853f42e9ae9b32 Mon Sep 17 00:00:00 2001
+From: Jan Baisch <jan.baisch@protonmail.com>
+Date: Wed, 12 Aug 2026 14:52:38 +0200
+Subject: [PATCH 03/30] platform/surface: aggregator_registry: Add Surface Pro
+ 12 (Intel)
+
+Add SAM client device nodes for the Surface Pro 12 (Intel), identified
+by the MSHW0743 platform-hub ACPI ID.
+
+Like the Surface Pro 10 and Surface Pro 11 (Intel), the device uses the
+same SAM client device layout as the Surface Pro 9, so reuse
+ssam_node_group_sp9.
+
+This enables the Surface Aggregator Module client devices required for
+the device's platform functionality.
+
+Signed-off-by: Jan Baisch <jan.baisch@protonmail.com>
+Link: https://github.com/linux-surface/kernel/pull/171
+Patchset: surface-sam
+---
+ drivers/platform/surface/surface_aggregator_registry.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/drivers/platform/surface/surface_aggregator_registry.c b/drivers/platform/surface/surface_aggregator_registry.c
+index 86799012d..0162fb4dd 100644
+--- a/drivers/platform/surface/surface_aggregator_registry.c
++++ b/drivers/platform/surface/surface_aggregator_registry.c
+@@ -461,6 +461,9 @@ static const struct acpi_device_id ssam_platform_hub_acpi_match[] = {
+ 	/* Surface Pro 11 */
+ 	{ "MSHW0583", (unsigned long)ssam_node_group_sp9 },
+ 
++	/* Surface Pro 12 (Intel) */
++	{ "MSHW0743", (unsigned long)ssam_node_group_sp9 },
++
+ 	/* Surface Book 2 */
+ 	{ "MSHW0107", (unsigned long)ssam_node_group_gen5 },
+ 
+-- 
+2.56.1
+
+From bf173753660ef6983dd696aa90c6fca5774811a8 Mon Sep 17 00:00:00 2001
+From: Peter Marshall <petms@proton.me>
+Date: Mon, 22 Jun 2026 11:26:33 -0400
+Subject: [PATCH 04/30] platform/surface: platform_profile: add fan power state
+ handling
+
+Add functionality that switches the fan off if a fan is present when
+entering a suspend transition and switches it back to normal operation
+afterward.
+
+Patchset: surface-sam
+---
+ .../surface/surface_platform_profile.c        | 63 +++++++++++++++++++
+ 1 file changed, 63 insertions(+)
+
+diff --git a/drivers/platform/surface/surface_platform_profile.c b/drivers/platform/surface/surface_platform_profile.c
+index 52c574472..de516ae8f 100644
+--- a/drivers/platform/surface/surface_platform_profile.c
++++ b/drivers/platform/surface/surface_platform_profile.c
+@@ -32,6 +32,11 @@ enum ssam_fan_profile {
+ 	SSAM_FAN_PROFILE_BEST_PERFORMANCE   = 4,
+ };
+ 
++enum ssam_fan_state {
++	SSAM_FAN_STATE_NORMAL  = 1,
++	SSAM_FAN_STATE_STANDBY = 2,
++};
++
+ struct ssam_tmp_profile_info {
+ 	__le32 profile;
+ 	__le16 unknown1;
+@@ -61,6 +66,13 @@ SSAM_DEFINE_SYNC_REQUEST_W(__ssam_fan_profile_set, u8, {
+ 	.instance_id = 0x01,
+ });
+ 
++SSAM_DEFINE_SYNC_REQUEST_W(__ssam_fan_state_set, u8, {
++	.target_category = SSAM_SSH_TC_FAN,
++	.target_id = SSAM_SSH_TID_SAM,
++	.command_id = 0x0f,
++	.instance_id = 0x01,
++});
++
+ static int ssam_tmp_profile_get(struct ssam_device *sdev, enum ssam_tmp_profile *p)
+ {
+ 	struct ssam_tmp_profile_info info;
+@@ -88,6 +100,13 @@ static int ssam_fan_profile_set(struct ssam_device *sdev, enum ssam_fan_profile
+ 	return ssam_retry(__ssam_fan_profile_set, sdev->ctrl, &profile);
+ }
+ 
++static int ssam_fan_state_set(struct ssam_device *sdev, enum ssam_fan_state s)
++{
++	const u8 state = s;
++
++	return ssam_retry(__ssam_fan_state_set, sdev->ctrl, &state);
++}
++
+ static int convert_ssam_tmp_to_profile(struct ssam_device *sdev, enum ssam_tmp_profile p)
+ {
+ 	switch (p) {
+@@ -236,6 +255,49 @@ static int surface_platform_profile_probe(struct ssam_device *sdev)
+ 	return PTR_ERR_OR_ZERO(tpd->ppdev);
+ }
+ 
++#ifdef CONFIG_PM_SLEEP
++
++static int surface_platform_profile_pm_prepare(struct device *dev)
++{
++	struct ssam_platform_profile_device *tpd;
++	int status;
++
++	tpd = dev_get_drvdata(dev);
++
++	if (tpd->has_fan) {
++		status = ssam_fan_state_set(tpd->sdev, SSAM_FAN_STATE_STANDBY);
++		if (status)
++			dev_err(&tpd->sdev->dev, "pm: fan standby notification failed");
++	}
++
++	return status;
++}
++
++static void surface_platform_profile_pm_complete(struct device *dev)
++{
++	struct ssam_platform_profile_device *tpd;
++	int status;
++
++	tpd = dev_get_drvdata(dev);
++
++	if (tpd->has_fan) {
++		status = ssam_fan_state_set(tpd->sdev, SSAM_FAN_STATE_NORMAL);
++		if (status)
++			dev_err(&tpd->sdev->dev, "pm: fan resume notification failed");
++	}
++}
++
++static const struct dev_pm_ops surface_platform_profile_pm_ops = {
++	.prepare  = surface_platform_profile_pm_prepare,
++	.complete = surface_platform_profile_pm_complete,
++};
++
++#else /* CONFIG_PM_SLEEP */
++
++static const struct dev_pm_ops surface_platform_profile_pm_ops = { };
++
++#endif /* CONFIG_PM_SLEEP */
++
+ static const struct ssam_device_id ssam_platform_profile_match[] = {
+ 	{ SSAM_SDEV(TMP, SAM, 0x00, 0x01) },
+ 	{ },
+@@ -247,6 +309,7 @@ static struct ssam_device_driver surface_platform_profile = {
+ 	.match_table = ssam_platform_profile_match,
+ 	.driver = {
+ 		.name = "surface_platform_profile",
++		.pm = &surface_platform_profile_pm_ops,
+ 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ 	},
+ };
+-- 
+2.56.1
+
+From fedaa7401fcc8a59f6e69d7bc1a87dc6545b386c Mon Sep 17 00:00:00 2001
+From: Wu Enqiang <janussss@163.com>
+Date: Sat, 24 Oct 2026 13:49:21 +0800
+Subject: [PATCH 05/30] surface: aggregator: propagate -EPROBE_DEFER from
+ ssam_irq_setup()
+
+gpiod_get() can fail with -EPROBE_DEFER when the GPIO controller
+providing the "ssam_wakeup-int" GPIO has not been probed yet. The
+current error path falls back to fwnode_irq_get(), which returns
+-EINVAL because this device only declares GPIO resources. The probe
+then fails hard and is never retried.
+
+This has been reported across various Surface devices since v6.12,
+including the Pro 6 and Pro 9 that were used to reproduce it. With
+the SSAM controller down, dependent ACPI devices, e.g. the battery
+with its _DEP on the SAN node, are never enumerated and battery
+status is missing.
+
+Use gpiod_get_optional() and propagate errors to the caller so that
+probing is deferred until the GPIO controller becomes available. Only
+when no wakeup GPIO is described at all, fall back to fwnode_irq_get().
+
+Fixes: b27622f13172 ("platform/surface: Add OF support")
+Reported-by: Chris Simpson <chris@nilk.net>
+Link: https://lore.kernel.org/platform-driver-x86/d0bb21cc-6d3c-4526-8204-2511da51a6ac@nilk.net
+Link: https://github.com/linux-surface/linux-surface/issues/2219
+Tested-by: Chris Simpson <chris@nilk.net>
+Tested-by: Wu Enqiang <janussss@163.com>
+Cc: stable@vger.kernel.org
+Signed-off-by: Wu Enqiang <janussss@163.com>
+Patchset: surface-sam
+---
+ drivers/platform/surface/aggregator/controller.c | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/platform/surface/aggregator/controller.c b/drivers/platform/surface/aggregator/controller.c
+index 6a8430cb9..8846d22c6 100644
+--- a/drivers/platform/surface/aggregator/controller.c
++++ b/drivers/platform/surface/aggregator/controller.c
+@@ -2753,12 +2753,20 @@ int ssam_irq_setup(struct ssam_controller *ctrl)
+ 	 */
+ 	const int irqf = IRQF_ONESHOT | IRQF_TRIGGER_RISING | IRQF_NO_AUTOEN;
+ 
+-	gpiod = gpiod_get(dev, "ssam_wakeup-int", GPIOD_ASIS);
+-	if (IS_ERR(gpiod)) {
+-		irq = fwnode_irq_get(dev_fwnode(dev), 0);
+-	} else {
++	/*
++	 * Only fall back to the fwnode IRQ if no wakeup GPIO is described
++	 * at all. Any other error, in particular -EPROBE_DEFER while the
++	 * GPIO controller has not been registered yet, must reach the probe.
++	 */
++	gpiod = gpiod_get_optional(dev, "ssam_wakeup-int", GPIOD_ASIS);
++	if (IS_ERR(gpiod))
++		return PTR_ERR(gpiod);
++
++	if (gpiod) {
+ 		irq = gpiod_to_irq(gpiod);
+ 		gpiod_put(gpiod);
++	} else {
++		irq = fwnode_irq_get(dev_fwnode(dev), 0);
+ 	}
+ 
+ 	if (irq < 0)
+-- 
+2.56.1
+
+From f5832186c8888281526c72a455a989a34010d323 Mon Sep 17 00:00:00 2001
+From: Lars Schellhas van Kisfeld
+ <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Date: Mon, 16 Nov 2026 11:00:38 +0100
+Subject: [PATCH 06/30] platform/surface: platform_profile: fix uninitialized
+ return in pm_prepare
+
+surface_platform_profile_pm_prepare() declares "int status;" without an
+initializer and only assigns it inside the "if (tpd->has_fan)" block.
+On devices where the "has_fan" property is not set, such as the Surface
+Pro 7 and the Surface Book 3, the function returns whatever happens to be
+on the stack. Any non-zero value makes the PM core abort the transition:
+
+  surface_platform_profile 01:03:01:00:01: PM: device_prepare():
+    surface_platform_profile_pm_prepare [surface_platform_profile]
+    returns -1050009088
+  surface_platform_profile 01:03:01:00:01: PM: not prepared for power
+    transition: code -1050009088
+  PM: Some devices failed to suspend, or early wake event detected
+
+and the machine immediately resumes instead of suspending.
+
+Initialize status to 0 so that devices without a fan report success.
+
+Fixes: 743c726b18f6 ("platform/surface: platform_profile: add fan power state handling")
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ drivers/platform/surface/surface_platform_profile.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/platform/surface/surface_platform_profile.c b/drivers/platform/surface/surface_platform_profile.c
+index de516ae8f..887cf2aeb 100644
+--- a/drivers/platform/surface/surface_platform_profile.c
++++ b/drivers/platform/surface/surface_platform_profile.c
+@@ -260,7 +260,7 @@ static int surface_platform_profile_probe(struct ssam_device *sdev)
+ static int surface_platform_profile_pm_prepare(struct device *dev)
+ {
+ 	struct ssam_platform_profile_device *tpd;
+-	int status;
++	int status = 0;
+ 
+ 	tpd = dev_get_drvdata(dev);
+ 
+-- 
+2.56.1
+
+From 1d4e69f1ee263ee927935b6fc7da73208f0d2bfb Mon Sep 17 00:00:00 2001
+From: Lars Schellhas van Kisfeld
+ <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Date: Mon, 9 Nov 2026 18:04:52 +0100
+Subject: [PATCH 07/30] platform/surface: aggregator_registry: Add thermal
+ sensors and fan speed for Surface Book 3
+
+The Surface Book 3 EC provides the same thermal sensor (TMP, function 2)
+and fan speed (FAN, instance 1) interfaces as the newer devices that
+already list them, but the Surface Book 3 node group does not include
+them. Add both nodes so that surface_temp and surface_fan can bind.
+
+Tested on a Surface Book 3 (15", i7-1065G7) by registering the same two
+nodes from an out-of-tree module: surface_temp exposes the nine EC
+sensors (I_RTS1 to I_RTS8 and I_VTS1, names reported by the EC) and
+surface_fan reports the fan speed. The values match the raw EC readings
+obtained through the SSAM cdev.
+
+The fan maximum already follows the platform profile on this device
+(about 6000 to 8000 rpm from low-power to performance), so keep the
+platform profile node without the has_fan property.
+
+The analysis, the out-of-tree test module and this changelog were
+prepared with the help of an AI coding assistant (Claude, Anthropic).
+I reviewed the change and tested it on the device as described above.
+
+Link: https://github.com/linux-surface/kernel/issues/117
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ drivers/platform/surface/surface_aggregator_registry.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/platform/surface/surface_aggregator_registry.c b/drivers/platform/surface/surface_aggregator_registry.c
+index 0162fb4dd..5452d7c4c 100644
+--- a/drivers/platform/surface/surface_aggregator_registry.c
++++ b/drivers/platform/surface/surface_aggregator_registry.c
+@@ -241,6 +241,8 @@ static const struct software_node *ssam_node_group_sb3[] = {
+ 	&ssam_node_bat_main,
+ 	&ssam_node_bat_sb3base,
+ 	&ssam_node_tmp_perf_profile,
++	&ssam_node_tmp_sensors,
++	&ssam_node_fan_speed,
+ 	&ssam_node_bas_dtx,
+ 	&ssam_node_hid_base_keyboard,
+ 	&ssam_node_hid_base_touchpad,
+-- 
+2.56.1
+
+From b0bfd0e1302d3a5513740568a6d809884be56315 Mon Sep 17 00:00:00 2001
+From: Lars Schellhas van Kisfeld
+ <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Date: Sun, 15 Nov 2026 12:33:06 +0100
+Subject: [PATCH 08/30] hwmon: surface_temp: Add support for the KIP thermal
+ sensors
+
+On the Surface Book 3, the base (keyboard and peripheral controller, KIP)
+has its own set of thermal sensors behind the same TMP interface as the
+ones on the main controller (SAM). Add a match entry for the KIP target
+so that the driver can bind to such a node.
+
+Devices only get a TMP node on the KIP target if the registry lists one
+for them, so this does not change anything for other devices.
+
+Tested on a Surface Book 3 (15", i7-1065G7) with the registry node from
+the next patch, registered from an out-of-tree module: the driver binds
+and exposes the nine base sensors (I_RTS1 to I_RTS8 and I_VTS1, names
+reported by the EC).
+
+The analysis, the out-of-tree test module and this changelog were
+prepared with the help of an AI coding assistant (Claude, Anthropic).
+I reviewed the change and tested it on the device as described above.
+
+Link: https://github.com/linux-surface/kernel/issues/117
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ drivers/hwmon/surface_temp.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/hwmon/surface_temp.c b/drivers/hwmon/surface_temp.c
+index 8510bfa60..078c1adb2 100644
+--- a/drivers/hwmon/surface_temp.c
++++ b/drivers/hwmon/surface_temp.c
+@@ -216,6 +216,7 @@ static int ssam_temp_probe(struct ssam_device *sdev)
+ 
+ static const struct ssam_device_id ssam_temp_match[] = {
+ 	{ SSAM_SDEV(TMP, SAM, 0x00, 0x02) },
++	{ SSAM_SDEV(TMP, KIP, 0x00, 0x02) },
+ 	{ },
+ };
+ MODULE_DEVICE_TABLE(ssam, ssam_temp_match);
+-- 
+2.56.1
+
+From ab4d54cfb1004aa41436300104f0b30b5339d248 Mon Sep 17 00:00:00 2001
+From: Lars Schellhas van Kisfeld
+ <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Date: Sun, 15 Nov 2026 12:33:06 +0100
+Subject: [PATCH 09/30] platform/surface: aggregator_registry: Add base thermal
+ sensors for Surface Book 3
+
+The Surface Book 3 base provides a second set of thermal sensors on the
+KIP target. Add the node below the base hub, like the other base
+devices, so that it is removed when the clipboard is detached and added
+again on attach, and so that surface_temp can bind to it.
+
+On Windows, the skin temperature of the base (I_VTS1 on KIP) is the
+input of the power management loop that limits the dGPU.
+
+Tested on a Surface Book 3 (15", i7-1065G7) by registering the same node
+below the base hub from an out-of-tree module, together with the
+surface_temp match entry from the previous patch: a second
+surface_thermal hwmon device appears with the nine base sensors. Both
+hwmon devices report the same sensor names, as provided by the EC; they
+can be told apart by their device path.
+
+The analysis, the out-of-tree test module and this changelog were
+prepared with the help of an AI coding assistant (Claude, Anthropic).
+I reviewed the change and tested it on the device as described above.
+
+Link: https://github.com/linux-surface/kernel/issues/117
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ drivers/platform/surface/surface_aggregator_registry.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/platform/surface/surface_aggregator_registry.c b/drivers/platform/surface/surface_aggregator_registry.c
+index 5452d7c4c..6e5439f02 100644
+--- a/drivers/platform/surface/surface_aggregator_registry.c
++++ b/drivers/platform/surface/surface_aggregator_registry.c
+@@ -95,6 +95,12 @@ static const struct software_node ssam_node_tmp_sensors = {
+ 	.parent = &ssam_node_root,
+ };
+ 
++/* Thermal sensors of the Surface Book 3 base (KIP). */
++static const struct software_node ssam_node_tmp_sensors_sb3base = {
++	.name = "ssam:01:03:02:00:02",
++	.parent = &ssam_node_hub_base,
++};
++
+ /* Fan speed function. */
+ static const struct software_node ssam_node_fan_speed = {
+ 	.name = "ssam:01:05:01:01:01",
+@@ -242,6 +248,7 @@ static const struct software_node *ssam_node_group_sb3[] = {
+ 	&ssam_node_bat_sb3base,
+ 	&ssam_node_tmp_perf_profile,
+ 	&ssam_node_tmp_sensors,
++	&ssam_node_tmp_sensors_sb3base,
+ 	&ssam_node_fan_speed,
+ 	&ssam_node_bas_dtx,
+ 	&ssam_node_hid_base_keyboard,
+-- 
+2.56.1
+
+From 5e5dc0cc706e5f0db32764ff7d6a4df5999cdfdd Mon Sep 17 00:00:00 2001
+From: Lars Schellhas van Kisfeld
+ <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Date: Sun, 15 Nov 2026 13:15:45 +0100
+Subject: [PATCH 10/30] hwmon: surface_fan: Add support for the KIP fans
+
+The Surface Book 3 base (keyboard and peripheral controller, KIP) has
+two fans of its own, with the same FAN interface as the fan on the main
+controller (SAM), on instances 1 and 2. Add match entries for them so
+that the driver can bind to such nodes.
+
+Devices only get FAN nodes on the KIP target if the registry lists them,
+so this does not change anything for other devices.
+
+Tested on a Surface Book 3 (15", i7-1065G7) with the registry nodes from
+the next patch, registered from an out-of-tree module: the driver binds
+to both base fans. They report 0 rpm at idle; under dGPU load, the raw
+EC readings through the SSAM cdev showed both fans at about 2700 rpm
+after roughly two minutes.
+
+The analysis, the out-of-tree test module and this changelog were
+prepared with the help of an AI coding assistant (Claude, Anthropic).
+I reviewed the change and tested it on the device as described above.
+
+Link: https://github.com/linux-surface/kernel/issues/117
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ drivers/hwmon/surface_fan.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/hwmon/surface_fan.c b/drivers/hwmon/surface_fan.c
+index aafb4ac92..5fb18ae6c 100644
+--- a/drivers/hwmon/surface_fan.c
++++ b/drivers/hwmon/surface_fan.c
+@@ -64,6 +64,8 @@ static int surface_fan_probe(struct ssam_device *sdev)
+ 
+ static const struct ssam_device_id ssam_fan_match[] = {
+ 	{ SSAM_SDEV(FAN, SAM, 0x01, 0x01) },
++	{ SSAM_SDEV(FAN, KIP, 0x01, 0x01) },
++	{ SSAM_SDEV(FAN, KIP, 0x02, 0x01) },
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(ssam, ssam_fan_match);
+-- 
+2.56.1
+
+From 35c278391810ed2d14e3e72a4d855d0b6266a3a5 Mon Sep 17 00:00:00 2001
+From: Lars Schellhas van Kisfeld
+ <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Date: Sun, 15 Nov 2026 13:15:46 +0100
+Subject: [PATCH 11/30] platform/surface: aggregator_registry: Add base fans
+ for Surface Book 3
+
+The Surface Book 3 base has two fans on the KIP target (instances 1 and
+2), which start up under dGPU load. Add their fan speed nodes below the
+base hub, like the other base devices, so that surface_fan can bind to
+them.
+
+Tested on a Surface Book 3 (15", i7-1065G7) by registering the same
+nodes below the base hub from an out-of-tree module, together with the
+surface_fan match entries from the previous patch: two more surface_fan
+hwmon devices appear for the base fans.
+
+The analysis, the out-of-tree test module and this changelog were
+prepared with the help of an AI coding assistant (Claude, Anthropic).
+I reviewed the change and tested it on the device as described above.
+
+Link: https://github.com/linux-surface/kernel/issues/117
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ .../platform/surface/surface_aggregator_registry.c  | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/drivers/platform/surface/surface_aggregator_registry.c b/drivers/platform/surface/surface_aggregator_registry.c
+index 6e5439f02..d57ff7086 100644
+--- a/drivers/platform/surface/surface_aggregator_registry.c
++++ b/drivers/platform/surface/surface_aggregator_registry.c
+@@ -107,6 +107,17 @@ static const struct software_node ssam_node_fan_speed = {
+ 	.parent = &ssam_node_root,
+ };
+ 
++/* Fan speed functions of the Surface Book 3 base (KIP, two fans). */
++static const struct software_node ssam_node_fan_speed_sb3base_1 = {
++	.name = "ssam:01:05:02:01:01",
++	.parent = &ssam_node_hub_base,
++};
++
++static const struct software_node ssam_node_fan_speed_sb3base_2 = {
++	.name = "ssam:01:05:02:02:01",
++	.parent = &ssam_node_hub_base,
++};
++
+ /* Tablet-mode switch via KIP subsystem. */
+ static const struct software_node ssam_node_kip_tablet_switch = {
+ 	.name = "ssam:01:0e:01:00:01",
+@@ -250,6 +261,8 @@ static const struct software_node *ssam_node_group_sb3[] = {
+ 	&ssam_node_tmp_sensors,
+ 	&ssam_node_tmp_sensors_sb3base,
+ 	&ssam_node_fan_speed,
++	&ssam_node_fan_speed_sb3base_1,
++	&ssam_node_fan_speed_sb3base_2,
+ 	&ssam_node_bas_dtx,
+ 	&ssam_node_hid_base_keyboard,
+ 	&ssam_node_hid_base_touchpad,
+-- 
+2.56.1
+
+From 5d2b2c564c7f5e9a95c7067129258936cd55bcc2 Mon Sep 17 00:00:00 2001
+From: Lars Schellhas van Kisfeld
+ <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Date: Mon, 16 Nov 2026 17:00:35 +0100
+Subject: [PATCH 12/30] platform/surface: aggregator_registry: Add has_dptf
+ property for battery and AC
+
+The battery subsystem of the Surface Aggregator Module EC has two DPTF
+commands: the battery data (command 0x53) and the adapter rating
+(command 0x0f). Not every EC supports them. An EC that does not support
+a command does not answer it, so the request runs into a timeout and the
+drivers cannot find out about the support by sending the request.
+
+Add software nodes for the AC adapter and the primary battery with the
+boolean property "has_dptf", and use them in the groups of the devices
+whose EC supports the commands. The secondary battery of the Surface
+Book 3 gets the property as well. The surface_battery and surface_charger
+drivers send the requests only if the property is set (next patches).
+
+Surface Laptop 3 (15", AMD) and 4, Surface Pro 7+ and Surface Pro 9, 10
+and 11 (Intel) shared a group with devices that have no evidence (see
+below). They get their own group with the property. The device IDs
+without evidence stay on the old group.
+
+Devices that get the property, and why. M: the EC was measured to answer
+both commands. P: the Windows power management configuration of the
+device uses the battery data and the adapter rating, i.e. it expects
+the EC to answer. D: the Windows driver package of the device contains
+the component that provides this data to the configuration.
+
+  Surface Book 3 (13.5", 15")                      M (15"), P, D
+  Surface Laptop 3 (15", AMD)                      P
+  Surface Laptop 4 (13", Intel; 15", AMD)          P, D
+  Surface Laptop 5, 6                              P
+  Surface Laptop Go 1, 3                           P
+  Surface Laptop Go 2                              P, D
+  Surface Laptop Studio 1                          P, D
+  Surface Laptop Studio 2                          P
+  Surface Pro 7+                                   P, D
+  Surface Pro 8                                    P, D
+  Surface Pro 9                                    P
+  Surface Pro 10 (also 5G), Surface Pro 11         P, D
+  Surface Pro 9 5G (ARM)                           P
+  Surface Pro 11 (ARM)                             P, D
+
+Devices without the property, because the evidence above is missing
+for them: Surface Laptop 3 (13", Intel), Surface Pro 7 and Surface Pro 12
+(Intel). All other groups have no battery nodes. The property can be
+added for more devices when someone measures them.
+
+The analysis, the patch and this changelog were prepared with the help
+of an AI coding assistant (Claude, Anthropic). I reviewed the change.
+
+Link: https://github.com/linux-surface/surface-aggregator-module/issues/29
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ .../surface/surface_aggregator_registry.c     | 119 ++++++++++++++----
+ 1 file changed, 92 insertions(+), 27 deletions(-)
+
+diff --git a/drivers/platform/surface/surface_aggregator_registry.c b/drivers/platform/surface/surface_aggregator_registry.c
+index d57ff7086..39c2ca7ac 100644
+--- a/drivers/platform/surface/surface_aggregator_registry.c
++++ b/drivers/platform/surface/surface_aggregator_registry.c
+@@ -51,6 +51,12 @@ static const struct software_node ssam_node_hub_base = {
+ 	.parent = &ssam_node_root,
+ };
+ 
++/* Property of the battery and AC adapter devices of an EC with DPTF support. */
++static const struct property_entry ssam_node_has_dptf[] = {
++	PROPERTY_ENTRY_BOOL("has_dptf"),
++	{ }
++};
++
+ /* AC adapter. */
+ static const struct software_node ssam_node_bat_ac = {
+ 	.name = "ssam:01:02:01:01:01",
+@@ -67,6 +73,25 @@ static const struct software_node ssam_node_bat_main = {
+ static const struct software_node ssam_node_bat_sb3base = {
+ 	.name = "ssam:01:02:02:01:00",
+ 	.parent = &ssam_node_hub_base,
++	.properties = ssam_node_has_dptf,
++};
++
++/*
++ * AC adapter and primary battery of devices whose EC answers the DPTF
++ * requests (battery data, adapter rating). Sending these requests to an EC
++ * that does not support them runs into a timeout, so the drivers only send
++ * them if the device has the "has_dptf" property.
++ */
++static const struct software_node ssam_node_bat_ac_dptf = {
++	.name = "ssam:01:02:01:01:01",
++	.parent = &ssam_node_root,
++	.properties = ssam_node_has_dptf,
++};
++
++static const struct software_node ssam_node_bat_main_dptf = {
++	.name = "ssam:01:02:01:01:00",
++	.parent = &ssam_node_root,
++	.properties = ssam_node_has_dptf,
+ };
+ 
+ /* Platform profile / performance-mode device without a fan. */
+@@ -254,8 +279,8 @@ static const struct software_node *ssam_node_group_gen5[] = {
+ static const struct software_node *ssam_node_group_sb3[] = {
+ 	&ssam_node_root,
+ 	&ssam_node_hub_base,
+-	&ssam_node_bat_ac,
+-	&ssam_node_bat_main,
++	&ssam_node_bat_ac_dptf,
++	&ssam_node_bat_main_dptf,
+ 	&ssam_node_bat_sb3base,
+ 	&ssam_node_tmp_perf_profile,
+ 	&ssam_node_tmp_sensors,
+@@ -271,7 +296,7 @@ static const struct software_node *ssam_node_group_sb3[] = {
+ 	NULL,
+ };
+ 
+-/* Devices for Surface Laptop 3 and 4. */
++/* Devices for Surface Laptop 3 (13", Intel), without DPTF. */
+ static const struct software_node *ssam_node_group_sl3[] = {
+ 	&ssam_node_root,
+ 	&ssam_node_bat_ac,
+@@ -283,11 +308,23 @@ static const struct software_node *ssam_node_group_sl3[] = {
+ 	NULL,
+ };
+ 
++/* Devices for Surface Laptop 3 (15", AMD) and 4 (13", Intel; 15", AMD), with DPTF. */
++static const struct software_node *ssam_node_group_sl3_dptf[] = {
++	&ssam_node_root,
++	&ssam_node_bat_ac_dptf,
++	&ssam_node_bat_main_dptf,
++	&ssam_node_tmp_perf_profile,
++	&ssam_node_hid_main_keyboard,
++	&ssam_node_hid_main_touchpad,
++	&ssam_node_hid_main_iid5,
++	NULL,
++};
++
+ /* Devices for Surface Laptop 5. */
+ static const struct software_node *ssam_node_group_sl5[] = {
+ 	&ssam_node_root,
+-	&ssam_node_bat_ac,
+-	&ssam_node_bat_main,
++	&ssam_node_bat_ac_dptf,
++	&ssam_node_bat_main_dptf,
+ 	&ssam_node_tmp_perf_profile_with_fan,
+ 	&ssam_node_tmp_sensors,
+ 	&ssam_node_fan_speed,
+@@ -301,8 +338,8 @@ static const struct software_node *ssam_node_group_sl5[] = {
+ /* Devices for Surface Laptop 6. */
+ static const struct software_node *ssam_node_group_sl6[] = {
+ 	&ssam_node_root,
+-	&ssam_node_bat_ac,
+-	&ssam_node_bat_main,
++	&ssam_node_bat_ac_dptf,
++	&ssam_node_bat_main_dptf,
+ 	&ssam_node_tmp_perf_profile_with_fan,
+ 	&ssam_node_tmp_sensors,
+ 	&ssam_node_fan_speed,
+@@ -327,8 +364,8 @@ static const struct software_node *ssam_node_group_sl7[] = {
+ /* Devices for Surface Laptop Studio 1. */
+ static const struct software_node *ssam_node_group_sls1[] = {
+ 	&ssam_node_root,
+-	&ssam_node_bat_ac,
+-	&ssam_node_bat_main,
++	&ssam_node_bat_ac_dptf,
++	&ssam_node_bat_main_dptf,
+ 	&ssam_node_tmp_perf_profile,
+ 	&ssam_node_pos_tablet_switch,
+ 	&ssam_node_hid_sam_keyboard,
+@@ -343,8 +380,8 @@ static const struct software_node *ssam_node_group_sls1[] = {
+ /* Devices for Surface Laptop Studio 2. */
+ static const struct software_node *ssam_node_group_sls2[] = {
+ 	&ssam_node_root,
+-	&ssam_node_bat_ac,
+-	&ssam_node_bat_main,
++	&ssam_node_bat_ac_dptf,
++	&ssam_node_bat_main_dptf,
+ 	&ssam_node_tmp_perf_profile_with_fan,
+ 	&ssam_node_tmp_sensors,
+ 	&ssam_node_fan_speed,
+@@ -359,13 +396,13 @@ static const struct software_node *ssam_node_group_sls2[] = {
+ /* Devices for Surface Laptop Go. */
+ static const struct software_node *ssam_node_group_slg1[] = {
+ 	&ssam_node_root,
+-	&ssam_node_bat_ac,
+-	&ssam_node_bat_main,
++	&ssam_node_bat_ac_dptf,
++	&ssam_node_bat_main_dptf,
+ 	&ssam_node_tmp_perf_profile,
+ 	NULL,
+ };
+ 
+-/* Devices for Surface Pro 7 and Surface Pro 7+. */
++/* Devices for Surface Pro 7, without DPTF. */
+ static const struct software_node *ssam_node_group_sp7[] = {
+ 	&ssam_node_root,
+ 	&ssam_node_bat_ac,
+@@ -374,12 +411,21 @@ static const struct software_node *ssam_node_group_sp7[] = {
+ 	NULL,
+ };
+ 
++/* Devices for Surface Pro 7+, with DPTF. */
++static const struct software_node *ssam_node_group_sp7_dptf[] = {
++	&ssam_node_root,
++	&ssam_node_bat_ac_dptf,
++	&ssam_node_bat_main_dptf,
++	&ssam_node_tmp_perf_profile,
++	NULL,
++};
++
+ /* Devices for Surface Pro 8 */
+ static const struct software_node *ssam_node_group_sp8[] = {
+ 	&ssam_node_root,
+ 	&ssam_node_hub_kip,
+-	&ssam_node_bat_ac,
+-	&ssam_node_bat_main,
++	&ssam_node_bat_ac_dptf,
++	&ssam_node_bat_main_dptf,
+ 	&ssam_node_tmp_perf_profile,
+ 	&ssam_node_kip_tablet_switch,
+ 	&ssam_node_hid_kip_keyboard,
+@@ -391,7 +437,7 @@ static const struct software_node *ssam_node_group_sp8[] = {
+ 	NULL,
+ };
+ 
+-/* Devices for Surface Pro 9, 10 and 11 (Intel/x86) */
++/* Devices for Surface Pro 12 (Intel/x86), without DPTF. */
+ static const struct software_node *ssam_node_group_sp9[] = {
+ 	&ssam_node_root,
+ 	&ssam_node_hub_kip,
+@@ -410,12 +456,31 @@ static const struct software_node *ssam_node_group_sp9[] = {
+ 	NULL,
+ };
+ 
++/* Devices for Surface Pro 9, 10 and 11 (Intel/x86), with DPTF. */
++static const struct software_node *ssam_node_group_sp9_dptf[] = {
++	&ssam_node_root,
++	&ssam_node_hub_kip,
++	&ssam_node_bat_ac_dptf,
++	&ssam_node_bat_main_dptf,
++	&ssam_node_tmp_perf_profile_with_fan,
++	&ssam_node_tmp_sensors,
++	&ssam_node_fan_speed,
++	&ssam_node_pos_tablet_switch,
++	&ssam_node_hid_kip_keyboard,
++	&ssam_node_hid_kip_penstash,
++	&ssam_node_hid_kip_touchpad,
++	&ssam_node_hid_kip_fwupd,
++	&ssam_node_hid_sam_sensors,
++	&ssam_node_hid_sam_ucm_ucsi,
++	NULL,
++};
++
+ /* Devices for Surface Pro 9 5G (ARM/QCOM) */
+ static const struct software_node *ssam_node_group_sp9_5g[] = {
+ 	&ssam_node_root,
+ 	&ssam_node_hub_kip,
+-	&ssam_node_bat_ac,
+-	&ssam_node_bat_main,
++	&ssam_node_bat_ac_dptf,
++	&ssam_node_bat_main_dptf,
+ 	&ssam_node_tmp_sensors,
+ 	&ssam_node_hid_kip_keyboard,
+ 	&ssam_node_hid_kip_penstash,
+@@ -430,8 +495,8 @@ static const struct software_node *ssam_node_group_sp9_5g[] = {
+ static const struct software_node *ssam_node_group_sp11[] = {
+ 	&ssam_node_root,
+ 	&ssam_node_hub_kip,
+-	&ssam_node_bat_ac,
+-	&ssam_node_bat_main,
++	&ssam_node_bat_ac_dptf,
++	&ssam_node_bat_main_dptf,
+ 	&ssam_node_tmp_perf_profile_with_fan,
+ 	&ssam_node_tmp_sensors,
+ 	&ssam_node_fan_speed,
+@@ -469,19 +534,19 @@ static const struct acpi_device_id ssam_platform_hub_acpi_match[] = {
+ 	{ "MSHW0116", (unsigned long)ssam_node_group_sp7 },
+ 
+ 	/* Surface Pro 7+ */
+-	{ "MSHW0119", (unsigned long)ssam_node_group_sp7 },
++	{ "MSHW0119", (unsigned long)ssam_node_group_sp7_dptf },
+ 
+ 	/* Surface Pro 8 */
+ 	{ "MSHW0263", (unsigned long)ssam_node_group_sp8 },
+ 
+ 	/* Surface Pro 9 */
+-	{ "MSHW0343", (unsigned long)ssam_node_group_sp9 },
++	{ "MSHW0343", (unsigned long)ssam_node_group_sp9_dptf },
+ 
+ 	/* Surface Pro 10 */
+-	{ "MSHW0510", (unsigned long)ssam_node_group_sp9 },
++	{ "MSHW0510", (unsigned long)ssam_node_group_sp9_dptf },
+ 
+ 	/* Surface Pro 11 */
+-	{ "MSHW0583", (unsigned long)ssam_node_group_sp9 },
++	{ "MSHW0583", (unsigned long)ssam_node_group_sp9_dptf },
+ 
+ 	/* Surface Pro 12 (Intel) */
+ 	{ "MSHW0743", (unsigned long)ssam_node_group_sp9 },
+@@ -502,10 +567,10 @@ static const struct acpi_device_id ssam_platform_hub_acpi_match[] = {
+ 	{ "MSHW0114", (unsigned long)ssam_node_group_sl3 },
+ 
+ 	/* Surface Laptop 3 (15", AMD) and 4 (15", AMD) */
+-	{ "MSHW0110", (unsigned long)ssam_node_group_sl3 },
++	{ "MSHW0110", (unsigned long)ssam_node_group_sl3_dptf },
+ 
+ 	/* Surface Laptop 4 (13", Intel) */
+-	{ "MSHW0250", (unsigned long)ssam_node_group_sl3 },
++	{ "MSHW0250", (unsigned long)ssam_node_group_sl3_dptf },
+ 
+ 	/* Surface Laptop 5 */
+ 	{ "MSHW0350", (unsigned long)ssam_node_group_sl5 },
+-- 
+2.56.1
+
+From 1cad66b1f95139acd1f9ef55efe8a4478d0358ea Mon Sep 17 00:00:00 2001
+From: Lars Schellhas van Kisfeld
+ <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Date: Mon, 16 Nov 2026 21:20:34 +0100
+Subject: [PATCH 13/30] power: supply: surface_battery: Add DPTF battery data
+
+The battery subsystem of the Surface Aggregator Module EC provides the
+data that platform power management (DPTF) uses: the battery's peak and
+sustained power, its impedance and no-load voltage, the power available
+from the connected sources and the rest-of-platform power. The EC sends
+it as event 0x53 when the power source changes, and answers a request
+with the same command ID. The driver already receives the event, but
+drops it ("TODO: Implement support for DPTF event").
+
+Request the data at probe time, when the external power changes and after
+resume from suspend (it can be stale then, for example if the power was
+disconnected while suspended), update it from the event, and expose it in
+a "dptf" attribute group on the battery. The attribute names and units
+follow the DPTF battery participant (drivers/acpi/dptf/dptf_power.c,
+INT3532). The group name is neutral on purpose: the driver does not
+implement that participant's interface.
+
+An EC that does not support the command does not answer the request and
+the request runs into a timeout, so the driver cannot use the request to
+find out about the support. It handles the data only on devices that
+have the "has_dptf" device property, which the Surface Aggregator
+registry sets for the devices that support it. Everywhere else the
+driver sends no request, ignores the event and does not create the
+attribute group. If the request fails on a device with the property,
+the driver logs a warning and goes on without the data.
+
+The first byte of the data is a version, which is 1 on the Surface Book 3.
+The driver warns once per device about any other value but still exposes
+the data, since the layout is checked by its length.
+
+User space uses this to reproduce the Windows power management, which
+sets, for example, the platform power limit (psys) from the available
+input power. On Linux it otherwise stays at its boot value.
+
+Tested on a Surface Book 3 (15", i7-1065G7, 7.3.4-1-surface) with the
+three patches built out of tree: the values for both batteries match
+the raw EC data read through the SSAM debug device, and unplugging and
+replugging the Surface PSU (with a USB-C charger connected) updated
+the base battery's available input power within a second (119.25 W ->
+65 W -> 119.25 W). Over 60 s at idle the driver sent no 0x53 request
+and no SAM request timed out.
+
+The analysis, the patch and this changelog were prepared with the help
+of an AI coding assistant (Claude, Anthropic). I reviewed the change.
+
+Link: https://github.com/linux-surface/surface-aggregator-module/issues/29
+Link: https://github.com/linux-surface/linux-surface/issues/2383
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ .../ABI/testing/sysfs-class-power-surface     |  92 +++++++++
+ drivers/power/supply/surface_battery.c        | 175 +++++++++++++++++-
+ 2 files changed, 261 insertions(+), 6 deletions(-)
+
+diff --git a/Documentation/ABI/testing/sysfs-class-power-surface b/Documentation/ABI/testing/sysfs-class-power-surface
+index 79cde4dcf..739cbb5ee 100644
+--- a/Documentation/ABI/testing/sysfs-class-power-surface
++++ b/Documentation/ABI/testing/sysfs-class-power-surface
+@@ -13,3 +13,95 @@ Description:
+ 
+ 		Valid values: In micro-Wh or micro-Ah, depending on the power unit
+ 		of the battery
++
++What:		/sys/class/power_supply/<supply_name>/dptf/max_platform_power_mw
++Date:		November 2026
++KernelVersion:	7.4
++Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
++Description:
++		Maximum peak power the battery can deliver, in mW (DPTF PMAX).
++
++		The embedded controller provides this value for platform power
++		management (DPTF) and updates it when the power source changes
++		and on resume from suspend.
++		The attribute is only present on devices whose embedded
++		controller is known to provide the data.
++
++		Access: Read
++
++What:		/sys/class/power_supply/<supply_name>/dptf/max_steady_state_power_mw
++Date:		November 2026
++KernelVersion:	7.4
++Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
++Description:
++		Maximum sustained power the battery can deliver, in mW (DPTF PBSS).
++
++		The embedded controller provides this value for platform power
++		management (DPTF) and updates it when the power source changes
++		and on resume from suspend.
++		The attribute is only present on devices whose embedded
++		controller is known to provide the data.
++
++		Access: Read
++
++What:		/sys/class/power_supply/<supply_name>/dptf/high_freq_impedance_mohm
++Date:		November 2026
++KernelVersion:	7.4
++Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
++Description:
++		High-frequency impedance of the battery, in mOhm (DPTF RBHF).
++
++		The embedded controller provides this value for platform power
++		management (DPTF) and updates it when the power source changes
++		and on resume from suspend.
++		The attribute is only present on devices whose embedded
++		controller is known to provide the data.
++
++		Access: Read
++
++What:		/sys/class/power_supply/<supply_name>/dptf/no_load_voltage_mv
++Date:		November 2026
++KernelVersion:	7.4
++Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
++Description:
++		No-load voltage of the battery, in mV (DPTF VBNL).
++
++		The embedded controller provides this value for platform power
++		management (DPTF) and updates it when the power source changes
++		and on resume from suspend.
++		The attribute is only present on devices whose embedded
++		controller is known to provide the data.
++
++		Access: Read
++
++What:		/sys/class/power_supply/<supply_name>/dptf/available_input_power_mw
++Date:		November 2026
++KernelVersion:	7.4
++Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
++Description:
++		Power available to the platform from the connected power sources,
++		in mW, as reported by the embedded controller.
++
++		The embedded controller provides this value for platform power
++		management (DPTF) and updates it when the power source changes
++		and on resume from suspend.
++		The attribute is only present on devices whose embedded
++		controller is known to provide the data.
++
++		Access: Read
++
++What:		/sys/class/power_supply/<supply_name>/dptf/rest_of_platform_power_mw
++Date:		November 2026
++KernelVersion:	7.4
++Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
++Description:
++		Power of the rest of the platform, in mW (DPTF PROP), as reported
++		by the embedded controller.
++
++		The embedded controller provides this value for platform power
++		management (DPTF) and updates it when the power source changes
++		and on resume from suspend.
++		The attribute is only present on devices whose embedded
++		controller is known to provide the data.
++
++		Access: Read
+diff --git a/drivers/power/supply/surface_battery.c b/drivers/power/supply/surface_battery.c
+index dac19932c..ef319c072 100644
+--- a/drivers/power/supply/surface_battery.c
++++ b/drivers/power/supply/surface_battery.c
+@@ -12,6 +12,7 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/power_supply.h>
++#include <linux/property.h>
+ #include <linux/sysfs.h>
+ #include <linux/types.h>
+ #include <linux/workqueue.h>
+@@ -81,6 +82,26 @@ struct spwr_bst {
+ 
+ static_assert(sizeof(struct spwr_bst) == 16);
+ 
++/*
++ * Battery data for platform power management (DPTF), command 0x53. The EC
++ * also sends it as an event when the power source changes. The field names
++ * follow the DPTF battery participant (see drivers/acpi/dptf/dptf_power.c).
++ */
++struct spwr_dptf {
++	__u8 version;
++	__le32 max_platform_power;	/* mW, peak power the battery can deliver (PMAX) */
++	__le32 max_steady_state_power;	/* mW, sustained battery power (PBSS) */
++	__le16 high_freq_impedance;	/* mOhm (RBHF) */
++	__le16 no_load_voltage;		/* mV (VBNL) */
++	__le32 available_input_power;	/* mW, power available from all sources */
++	__le32 rest_of_platform_power;	/* mW (PROP) */
++} __packed;
++
++static_assert(sizeof(struct spwr_dptf) == 21);
++
++/* The only DPTF data version seen on devices so far (Surface Book 3). */
++#define SPWR_DPTF_VERSION		1
++
+ #define SPWR_BIX_REVISION		0
+ #define SPWR_BATTERY_VALUE_UNKNOWN	0xffffffff
+ 
+@@ -102,6 +123,12 @@ SSAM_DEFINE_SYNC_REQUEST_CL_R(ssam_bat_get_bst, struct spwr_bst, {
+ 	.command_id      = 0x03,
+ });
+ 
++/* Get battery data for platform power management (DPTF). */
++SSAM_DEFINE_SYNC_REQUEST_CL_R(ssam_bat_get_dptf, struct spwr_dptf, {
++	.target_category = SSAM_SSH_TC_BAT,
++	.command_id      = 0x53,
++});
++
+ /* Set battery trip point (_BTP). */
+ SSAM_DEFINE_SYNC_REQUEST_CL_W(ssam_bat_set_btp, __le32, {
+ 	.target_category = SSAM_SSH_TC_BAT,
+@@ -134,6 +161,10 @@ struct spwr_battery_device {
+ 	struct spwr_bix bix;
+ 	struct spwr_bst bst;
+ 	u32 alarm;
++
++	bool has_dptf;		/* the device supports the DPTF request (device property) */
++	bool dptf_version_warned;
++	struct spwr_dptf dptf;
+ };
+ 
+ 
+@@ -196,6 +227,47 @@ static int spwr_battery_load_bst(struct spwr_battery_device *bat)
+ 	return ssam_retry(ssam_bat_get_bst, bat->sdev, &bat->bst);
+ }
+ 
++static void spwr_battery_check_dptf_version(struct spwr_battery_device *bat)
++{
++	lockdep_assert_held(&bat->lock);
++
++	if (bat->dptf.version == SPWR_DPTF_VERSION || bat->dptf_version_warned)
++		return;
++
++	bat->dptf_version_warned = true;
++	dev_warn(&bat->sdev->dev, "unexpected DPTF data version %u, the values may be wrong\n",
++		 bat->dptf.version);
++}
++
++static int spwr_battery_load_dptf_unlocked(struct spwr_battery_device *bat)
++{
++	int status;
++
++	lockdep_assert_held(&bat->lock);
++
++	status = ssam_retry(ssam_bat_get_dptf, bat->sdev, &bat->dptf);
++	if (!status)
++		spwr_battery_check_dptf_version(bat);
++
++	return status;
++}
++
++/* Reload the DPTF data, which can go stale while the driver is not notified. */
++static void spwr_battery_reload_dptf(struct spwr_battery_device *bat)
++{
++	int status;
++
++	if (!bat->has_dptf)
++		return;
++
++	mutex_lock(&bat->lock);
++	status = spwr_battery_load_dptf_unlocked(bat);
++	mutex_unlock(&bat->lock);
++
++	if (status)
++		dev_warn(&bat->sdev->dev, "failed to update DPTF data: %d\n", status);
++}
++
+ static int spwr_battery_set_alarm_unlocked(struct spwr_battery_device *bat, u32 value)
+ {
+ 	__le32 value_le = cpu_to_le32(value);
+@@ -340,6 +412,23 @@ static int spwr_battery_recheck_status(struct spwr_battery_device *bat)
+ 	return status;
+ }
+ 
++static int spwr_battery_update_dptf(struct spwr_battery_device *bat, const struct ssam_event *event)
++{
++	if (!bat->has_dptf)
++		return 0;
++
++	if (event->length < sizeof(bat->dptf))
++		return -EPROTO;
++
++	mutex_lock(&bat->lock);
++	memcpy(&bat->dptf, event->data, sizeof(bat->dptf));
++	spwr_battery_check_dptf_version(bat);
++	mutex_unlock(&bat->lock);
++
++	power_supply_changed(bat->psy);
++	return 0;
++}
++
+ static u32 spwr_notify_bat(struct ssam_event_notifier *nf, const struct ssam_event *event)
+ {
+ 	struct spwr_battery_device *bat = container_of(nf, struct spwr_battery_device, notif);
+@@ -376,10 +465,7 @@ static u32 spwr_notify_bat(struct ssam_event_notifier *nf, const struct ssam_eve
+ 		break;
+ 
+ 	case SAM_EVENT_CID_BAT_DPTF:
+-		/*
+-		 * TODO: Implement support for DPTF event.
+-		 */
+-		status = 0;
++		status = spwr_battery_update_dptf(bat, event);
+ 		break;
+ 
+ 	default:
+@@ -397,6 +483,9 @@ static void spwr_battery_update_bst_workfn(struct work_struct *work)
+ 
+ 	bat = container_of(dwork, struct spwr_battery_device, update_work);
+ 
++	/* The EC does not send the DPTF event for every power source change. */
++	spwr_battery_reload_dptf(bat);
++
+ 	status = spwr_battery_update_bst(bat, false);
+ 	if (status) {
+ 		dev_err(&bat->sdev->dev, "failed to update battery state: %d\n", status);
+@@ -713,7 +802,62 @@ static struct attribute *spwr_battery_attrs[] = {
+ 	&dev_attr_alarm.attr,
+ 	NULL,
+ };
+-ATTRIBUTE_GROUPS(spwr_battery);
++
++static const struct attribute_group spwr_battery_group = {
++	.attrs = spwr_battery_attrs,
++};
++
++/* -- DPTF attributes. ------------------------------------------------------ */
++
++#define SPWR_DPTF_SHOW(_name, _field, _get)						\
++static ssize_t _name##_show(struct device *dev, struct device_attribute *attr, char *buf)	\
++{											\
++	struct spwr_battery_device *bat = power_supply_get_drvdata(dev_to_psy(dev));	\
++	u32 value;									\
++											\
++	mutex_lock(&bat->lock);								\
++	value = _get(&bat->dptf._field);						\
++	mutex_unlock(&bat->lock);							\
++											\
++	return sysfs_emit(buf, "%u\n", value);						\
++}											\
++static DEVICE_ATTR_RO(_name)
++
++SPWR_DPTF_SHOW(max_platform_power_mw, max_platform_power, get_unaligned_le32);
++SPWR_DPTF_SHOW(max_steady_state_power_mw, max_steady_state_power, get_unaligned_le32);
++SPWR_DPTF_SHOW(high_freq_impedance_mohm, high_freq_impedance, get_unaligned_le16);
++SPWR_DPTF_SHOW(no_load_voltage_mv, no_load_voltage, get_unaligned_le16);
++SPWR_DPTF_SHOW(available_input_power_mw, available_input_power, get_unaligned_le32);
++SPWR_DPTF_SHOW(rest_of_platform_power_mw, rest_of_platform_power, get_unaligned_le32);
++
++static struct attribute *spwr_dptf_attrs[] = {
++	&dev_attr_max_platform_power_mw.attr,
++	&dev_attr_max_steady_state_power_mw.attr,
++	&dev_attr_high_freq_impedance_mohm.attr,
++	&dev_attr_no_load_voltage_mv.attr,
++	&dev_attr_available_input_power_mw.attr,
++	&dev_attr_rest_of_platform_power_mw.attr,
++	NULL,
++};
++
++static umode_t spwr_dptf_is_visible(struct kobject *kobj, struct attribute *attr, int n)
++{
++	struct spwr_battery_device *bat = power_supply_get_drvdata(dev_to_psy(kobj_to_dev(kobj)));
++
++	return bat->has_dptf ? attr->mode : 0;
++}
++
++static const struct attribute_group spwr_dptf_group = {
++	.name = "dptf",
++	.attrs = spwr_dptf_attrs,
++	.is_visible = spwr_dptf_is_visible,
++};
++
++static const struct attribute_group *spwr_battery_groups[] = {
++	&spwr_battery_group,
++	&spwr_dptf_group,
++	NULL,
++};
+ 
+ 
+ /* -- Device setup. --------------------------------------------------------- */
+@@ -755,6 +899,12 @@ static int spwr_battery_register(struct spwr_battery_device *bat)
+ 	if ((le32_to_cpu(sta) & SAM_BATTERY_STA_OK) != SAM_BATTERY_STA_OK)
+ 		return -ENODEV;
+ 
++	/*
++	 * The EC does not answer the DPTF request if it does not support it,
++	 * so only send it if the device is marked as supporting it.
++	 */
++	bat->has_dptf = device_property_read_bool(&bat->sdev->dev, "has_dptf");
++
+ 	/* Satisfy lockdep although we are in an exclusive context here. */
+ 	mutex_lock(&bat->lock);
+ 
+@@ -764,6 +914,14 @@ static int spwr_battery_register(struct spwr_battery_device *bat)
+ 		return status;
+ 	}
+ 
++	if (bat->has_dptf) {
++		status = spwr_battery_load_dptf_unlocked(bat);
++		if (status) {
++			dev_warn(&bat->sdev->dev, "failed to load DPTF data: %d\n", status);
++			bat->has_dptf = false;
++		}
++	}
++
+ 	if (spwr_battery_present(bat)) {
+ 		u32 cap_warn = get_unaligned_le32(&bat->bix.design_cap_warn);
+ 
+@@ -810,7 +968,12 @@ static int spwr_battery_register(struct spwr_battery_device *bat)
+ 
+ static int __maybe_unused surface_battery_resume(struct device *dev)
+ {
+-	return spwr_battery_recheck_full(dev_get_drvdata(dev));
++	struct spwr_battery_device *bat = dev_get_drvdata(dev);
++
++	/* The power source can have changed while suspended. */
++	spwr_battery_reload_dptf(bat);
++
++	return spwr_battery_recheck_full(bat);
+ }
+ static SIMPLE_DEV_PM_OPS(surface_battery_pm_ops, NULL, surface_battery_resume);
+ 
+-- 
+2.56.1
+
+From de77031832dd019f72f63549ed3e17d55620bf7f Mon Sep 17 00:00:00 2001
+From: Lars Schellhas van Kisfeld
+ <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Date: Mon, 16 Nov 2026 21:20:45 +0100
+Subject: [PATCH 14/30] power: supply: surface_charger: Add the adapter rating
+
+The EC also reports the power rating of the connected adapter (DPTF
+ARTG, command 0x0f), next to the power source (PSRC, 0x0d) that the
+driver already reads. Expose it as dptf/adapter_rating_mw on the AC
+device, with the name and unit of the DPTF power participant
+(drivers/acpi/dptf/dptf_power.c, INT3407). The group name is neutral on
+purpose: the driver does not implement that participant's interface.
+Reading it fails with ENODATA while the EC reports no known rating. The
+driver requests the value on every read and caches nothing, so it is
+never stale after resume.
+
+An EC that does not support the command does not answer the request and
+the request runs into a timeout, so the driver cannot use the request to
+find out about the support. It creates the attribute only on devices
+that have the "has_dptf" device property, which the Surface Aggregator
+registry sets for the devices that support it, and sends no request
+otherwise.
+
+Tested on a Surface Book 3 (15", i7-1065G7, 7.3.4-1-surface) with the
+three patches built out of tree: it reads 120000 with the Surface PSU,
+matching the raw EC data read through the SSAM debug device, and 65000
+while only a 65 W USB-C charger was connected.
+
+The analysis, the patch and this changelog were prepared with the help
+of an AI coding assistant (Claude, Anthropic). I reviewed the change.
+
+Link: https://github.com/linux-surface/surface-aggregator-module/issues/29
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ .../ABI/testing/sysfs-class-power-surface     | 13 ++++
+ drivers/power/supply/surface_charger.c        | 60 +++++++++++++++++++
+ 2 files changed, 73 insertions(+)
+
+diff --git a/Documentation/ABI/testing/sysfs-class-power-surface b/Documentation/ABI/testing/sysfs-class-power-surface
+index 739cbb5ee..176533cd3 100644
+--- a/Documentation/ABI/testing/sysfs-class-power-surface
++++ b/Documentation/ABI/testing/sysfs-class-power-surface
+@@ -105,3 +105,16 @@ Description:
+ 		controller is known to provide the data.
+ 
+ 		Access: Read
++
++What:		/sys/class/power_supply/<supply_name>/dptf/adapter_rating_mw
++Date:		November 2026
++KernelVersion:	7.4
++Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
++Description:
++		Power rating of the connected adapter, in mW (DPTF ARTG), as
++		reported by the embedded controller. Reading it fails with
++		ENODATA while no rating is known. The attribute is only present
++		on devices whose embedded controller is known to provide the
++		value.
++
++		Access: Read
+diff --git a/drivers/power/supply/surface_charger.c b/drivers/power/supply/surface_charger.c
+index e8e790f65..67321f261 100644
+--- a/drivers/power/supply/surface_charger.c
++++ b/drivers/power/supply/surface_charger.c
+@@ -11,6 +11,7 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/power_supply.h>
++#include <linux/property.h>
+ #include <linux/types.h>
+ 
+ #include <linux/surface_aggregator/device.h>
+@@ -40,6 +41,15 @@ SSAM_DEFINE_SYNC_REQUEST_CL_R(ssam_bat_get_psrc, __le32, {
+ });
+ 
+ 
++/* Get the power rating of the connected adapter (DPTF ARTG), in mW. */
++SSAM_DEFINE_SYNC_REQUEST_CL_R(ssam_bat_get_artg, __le32, {
++	.target_category = SSAM_SSH_TC_BAT,
++	.command_id      = 0x0f,
++});
++
++/* ARTG value while no rating is known (e.g. no adapter connected). */
++#define SPWR_AC_ARTG_UNKNOWN		0x80000000
++
+ /* -- Device structures. ---------------------------------------------------- */
+ 
+ struct spwr_psy_properties {
+@@ -59,6 +69,7 @@ struct spwr_ac_device {
+ 	struct mutex lock;  /* Guards access to state below. */
+ 
+ 	__le32 state;
++	bool has_artg;	/* the device supports the ARTG request (device property) */
+ };
+ 
+ 
+@@ -164,6 +175,48 @@ static int spwr_ac_get_property(struct power_supply *psy, enum power_supply_prop
+ }
+ 
+ 
++/* -- DPTF attributes. ------------------------------------------------------ */
++
++static ssize_t adapter_rating_mw_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct spwr_ac_device *ac = power_supply_get_drvdata(dev_to_psy(dev));
++	__le32 artg;
++	int status;
++
++	status = ssam_retry(ssam_bat_get_artg, ac->sdev, &artg);
++	if (status)
++		return status;
++
++	if (le32_to_cpu(artg) == SPWR_AC_ARTG_UNKNOWN)
++		return -ENODATA;
++
++	return sysfs_emit(buf, "%u\n", le32_to_cpu(artg));
++}
++static DEVICE_ATTR_RO(adapter_rating_mw);
++
++static struct attribute *spwr_ac_dptf_attrs[] = {
++	&dev_attr_adapter_rating_mw.attr,
++	NULL,
++};
++
++static umode_t spwr_ac_dptf_is_visible(struct kobject *kobj, struct attribute *attr, int n)
++{
++	struct spwr_ac_device *ac = power_supply_get_drvdata(dev_to_psy(kobj_to_dev(kobj)));
++
++	return ac->has_artg ? attr->mode : 0;
++}
++
++static const struct attribute_group spwr_ac_dptf_group = {
++	.name = "dptf",
++	.attrs = spwr_ac_dptf_attrs,
++	.is_visible = spwr_ac_dptf_is_visible,
++};
++
++static const struct attribute_group *spwr_ac_groups[] = {
++	&spwr_ac_dptf_group,
++	NULL,
++};
++
+ /* -- Device setup. --------------------------------------------------------- */
+ 
+ static char *battery_supplied_to[] = {
+@@ -208,7 +261,14 @@ static int spwr_ac_register(struct spwr_ac_device *ac)
+ 	if ((le32_to_cpu(sta) & SAM_BATTERY_STA_OK) != SAM_BATTERY_STA_OK)
+ 		return -ENODEV;
+ 
++	/*
++	 * An EC that does not support the ARTG request does not answer it, so
++	 * only send it on devices marked as supporting it.
++	 */
++	ac->has_artg = device_property_read_bool(&ac->sdev->dev, "has_dptf");
++
+ 	psy_cfg.drv_data = ac;
++	psy_cfg.attr_grp = spwr_ac_groups;
+ 	psy_cfg.supplied_to = battery_supplied_to;
+ 	psy_cfg.num_supplicants = ARRAY_SIZE(battery_supplied_to);
+ 
+-- 
+2.56.1
+
+From bf64a9420b1ed5a3700a0ef3db3be4fdc6d5790a Mon Sep 17 00:00:00 2001
+From: Maximilian Luz <luzmaximilian@gmail.com>
+Date: Tue, 17 Nov 2026 20:30:03 +0100
+Subject: [PATCH 15/30] platform/surface: aggregator_registry: Rename SP9 node
+ group to SP12
+
+The ssam_node_group_sp9 group used to be shared by the Surface Pro 9, 10
+and 11 (Intel). Those devices now use ssam_node_group_sp9_dptf, which adds
+the has_dptf property, leaving the group only for the Surface Pro 12
+(Intel). Rename it to match its actual user, which also avoids confusion
+with the Surface Pro 9 5G group.
+
+No functional change.
+
+Patchset: surface-sam
+---
+ drivers/platform/surface/surface_aggregator_registry.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/platform/surface/surface_aggregator_registry.c b/drivers/platform/surface/surface_aggregator_registry.c
+index 39c2ca7ac..d6597fa16 100644
+--- a/drivers/platform/surface/surface_aggregator_registry.c
++++ b/drivers/platform/surface/surface_aggregator_registry.c
+@@ -438,7 +438,7 @@ static const struct software_node *ssam_node_group_sp8[] = {
+ };
+ 
+ /* Devices for Surface Pro 12 (Intel/x86), without DPTF. */
+-static const struct software_node *ssam_node_group_sp9[] = {
++static const struct software_node *ssam_node_group_sp12[] = {
+ 	&ssam_node_root,
+ 	&ssam_node_hub_kip,
+ 	&ssam_node_bat_ac,
+@@ -549,7 +549,7 @@ static const struct acpi_device_id ssam_platform_hub_acpi_match[] = {
+ 	{ "MSHW0583", (unsigned long)ssam_node_group_sp9_dptf },
+ 
+ 	/* Surface Pro 12 (Intel) */
+-	{ "MSHW0743", (unsigned long)ssam_node_group_sp9 },
++	{ "MSHW0743", (unsigned long)ssam_node_group_sp12 },
+ 
+ 	/* Surface Book 2 */
+ 	{ "MSHW0107", (unsigned long)ssam_node_group_gen5 },
+-- 
+2.56.1
+
+From e14b8c8038e031f729f6e2ac367f442d07016e3f Mon Sep 17 00:00:00 2001
+From: Yuchao Tang <neveltyc@gmail.com>
+Date: Sat, 21 Nov 2026 00:58:25 +0800
+Subject: [PATCH 16/30] platform/surface: aggregator_registry: Add thermal
+ sensors and fan speed for Surface Laptop Go
+
+The Surface Laptop Go EC provides the same thermal sensor and fan speed
+interfaces as newer Surface models, but ssam_node_group_slg1 does not
+register them yet. Add both nodes so that surface_temp and surface_fan
+can bind.
+
+On the Surface Laptop Go 1, the separate fan profile command has no
+effect, so keep ssam_node_tmp_perf_profile without the has_fan property.
+
+ssam_node_group_slg1 is shared by the Surface Laptop Go 1, 2, and 3.
+This change has only been tested on a Surface Laptop Go 1, where
+surface_temp exposes the 11 EC thermal channels and surface_fan reports
+the fan speed; the Go 2 and Go 3 have not been tested on hardware.
+
+Signed-off-by: Yuchao Tang <neveltyc@gmail.com>
+Patchset: surface-sam
+---
+ drivers/platform/surface/surface_aggregator_registry.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/platform/surface/surface_aggregator_registry.c b/drivers/platform/surface/surface_aggregator_registry.c
+index d6597fa16..be1691c5f 100644
+--- a/drivers/platform/surface/surface_aggregator_registry.c
++++ b/drivers/platform/surface/surface_aggregator_registry.c
+@@ -399,6 +399,8 @@ static const struct software_node *ssam_node_group_slg1[] = {
+ 	&ssam_node_bat_ac_dptf,
+ 	&ssam_node_bat_main_dptf,
+ 	&ssam_node_tmp_perf_profile,
++	&ssam_node_tmp_sensors,
++	&ssam_node_fan_speed,
+ 	NULL,
+ };
+ 
+-- 
+2.56.1
+
+From 6fc44308a3cddac60c540d6cfdaf68833d2e60d8 Mon Sep 17 00:00:00 2001
+From: Jan Baisch <jan.baisch@protonmail.com>
+Date: Thu, 17 Dec 2026 20:58:10 +0100
+Subject: [PATCH 17/30] platform/surface: aggregator_tabletsw: accept longer
+ POS source-list responses
+
+The Surface Pro 12 Intel returns 24 bytes for a POS source list with one
+source: count 1, source ID 0 for the Type Cover, and the remaining bytes
+set to zero. The driver provides only 20 bytes of response capacity and
+requires the response length to match 4 + count * 4 exactly, so the POS
+tablet-mode client fails to probe.
+
+Use five ID slots to fit the reply. Check that the declared IDs fit in
+the array and are present in the reply. Ignore bytes beyond those IDs
+because the driver has no use for their contents.
+
+Link: https://github.com/linux-surface/linux-surface/issues/2144#issuecomment-5264372177
+Signed-off-by: Jan Baisch <jan.baisch@protonmail.com>
+Link: https://github.com/linux-surface/kernel/pull/173
+Patchset: surface-sam
+---
+ .../surface/surface_aggregator_tabletsw.c      | 18 ++++++++++++++----
+ 1 file changed, 14 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/platform/surface/surface_aggregator_tabletsw.c b/drivers/platform/surface/surface_aggregator_tabletsw.c
+index 35f777e9d..6c2caf3b9 100644
+--- a/drivers/platform/surface/surface_aggregator_tabletsw.c
++++ b/drivers/platform/surface/surface_aggregator_tabletsw.c
+@@ -327,7 +327,7 @@ module_param(tablet_mode_in_slate_state, bool, 0644);
+ MODULE_PARM_DESC(tablet_mode_in_slate_state, "Enable tablet mode in slate device posture, default is 'true'");
+ 
+ #define SSAM_EVENT_POS_CID_POSTURE_CHANGED	0x03
+-#define SSAM_POS_MAX_SOURCES			4
++#define SSAM_POS_MAX_SOURCES			5
+ 
+ enum ssam_pos_source_id {
+ 	SSAM_POS_SOURCE_COVER = 0x00,
+@@ -477,6 +477,8 @@ static int ssam_pos_get_sources_list(struct ssam_tablet_sw *sw, struct ssam_sour
+ {
+ 	struct ssam_request rqst;
+ 	struct ssam_response rsp;
++	u32 count;
++	size_t expected;
+ 	int status;
+ 
+ 	rqst.target_category = SSAM_SSH_TC_POS;
+@@ -501,9 +503,17 @@ static int ssam_pos_get_sources_list(struct ssam_tablet_sw *sw, struct ssam_sour
+ 		return -EPROTO;
+ 	}
+ 
+-	/* Make sure 'sources->count' matches with the response length. */
+-	if (get_unaligned_le32(&sources->count) * sizeof(__le32) + sizeof(__le32) != rsp.length) {
+-		dev_err(&sw->sdev->dev, "mismatch between number of sources and response size\n");
++	count = get_unaligned_le32(&sources->count);
++	if (count > ARRAY_SIZE(sources->id)) {
++		dev_err(&sw->sdev->dev, "too many posture sources: got %u, expected at most %zu\n",
++			count, ARRAY_SIZE(sources->id));
++		return -EPROTO;
++	}
++
++	expected = sizeof(sources->count) + count * sizeof(sources->id[0]);
++	if (rsp.length < expected) {
++		dev_err(&sw->sdev->dev, "source list response too short: got %zu bytes, expected at least %zu\n",
++			rsp.length, expected);
+ 		return -EPROTO;
+ 	}
+ 
+-- 
+2.56.1
+
+From 21793bd6990ee4714c63ad8ae0a309fe405c7220 Mon Sep 17 00:00:00 2001
+From: Jairo Valdivia <valdiviaprado.ing@gmail.com>
+Date: Mon, 2 Nov 2026 08:46:50 -0700
+Subject: [PATCH 18/30] power: supply: surface_charger: Fix positive return
+ value in spwr_ac_get_property()
+
+spwr_ac_update_unlocked() returns 1 when ac->state changes, 0 when
+unchanged, and a negative errno on failure. Checking if (status) in
+spwr_ac_get_property() causes the first property read observing a state
+transition (such as initial registration when AC is connected) to abort
+without populating val->intval and return +1 to power_supply_sysfs.
+
+Check for status < 0 and normalize status to 0 before reading the
+requested property.
+
+Fixes: e61ffb344591 ("power: supply: Add AC driver for Surface Aggregator Module")
+Signed-off-by: Jairo Valdivia <valdiviaprado.ing@gmail.com>
+Patchset: surface-sam
+---
+ drivers/power/supply/surface_charger.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/surface_charger.c b/drivers/power/supply/surface_charger.c
+index 67321f261..60bbbade5 100644
+--- a/drivers/power/supply/surface_charger.c
++++ b/drivers/power/supply/surface_charger.c
+@@ -156,8 +156,9 @@ static int spwr_ac_get_property(struct power_supply *psy, enum power_supply_prop
+ 	mutex_lock(&ac->lock);
+ 
+ 	status = spwr_ac_update_unlocked(ac);
+-	if (status)
++	if (status < 0)
+ 		goto out;
++	status = 0;
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_ONLINE:
+-- 
+2.56.1
+
+From 68584ff94b3ecf74bde5c13d1858cac2a3495c77 Mon Sep 17 00:00:00 2001
+From: Requiem <magnushegge@gmail.com>
+Date: Thu, 10 Dec 2026 04:01:13 +0100
+Subject: [PATCH 19/30] platform/surface: aggregator: Add fingerprint reader
+ target category
+
+The Microsoft Surface Pro 9 Signature Keyboard (Type Cover V7) with
+Fingerprint Reader exposes an ELAN (04F3:0C7B) Match-on-Chip + SDCP
+sensor over SSAM on the KIP target:
+
+  - TC=0x27, TID=0x02 (KIP), IID=0x00
+  - CID=0x00: ELAN framed command/response tunnel
+  - CID=0x02: Asynchronous touch/result-ready event notification (rqid=0x27)
+  - CID=0x03 / CID=0x04: Enable / disable TC=0x27 event notifications
+  - CID=0x06: Query FPR firmware version
+
+Currently SSH_NUM_EVENTS is 38 (matching SSAM_SSH_TC_POS = 0x26), which
+causes ssh_rqid_is_event() and ssam_notifier_register() to reject TC=0x27
+(39) notifications. Because polling ELAN VerifyGetResult (0x93) before a
+finger touch cancels VerifyStart (0x92) on the sensor MCU, receiving
+hardware TC=0x27 events is required for userspace (libfprint) or future
+in-kernel clients to drive the sensor reliably.
+
+Add SSAM_SSH_TC_FPR = 0x27 to enum ssam_ssh_tc and trace definitions,
+and bump SSH_NUM_EVENTS from 38 to 39.
+
+Tested on Microsoft Surface Pro 9 with Type Cover V7 Fingerprint Reader
+(ELAN bridge FW 0x0418) on Linux 7.3.6-arch1-1-surface via
+/dev/surface/aggregator and libfprint (enroll, verify, delete).
+
+Signed-off-by: Requiem <magnushegge@gmail.com>
+Patchset: surface-sam
+---
+ drivers/platform/surface/aggregator/trace.h   | 4 +++-
+ include/linux/surface_aggregator/serial_hub.h | 3 ++-
+ 2 files changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/platform/surface/aggregator/trace.h b/drivers/platform/surface/aggregator/trace.h
+index caf7d3cb5..e4c4947ef 100644
+--- a/drivers/platform/surface/aggregator/trace.h
++++ b/drivers/platform/surface/aggregator/trace.h
+@@ -90,6 +90,7 @@ TRACE_DEFINE_ENUM(SSAM_SSH_TC_SYS);
+ TRACE_DEFINE_ENUM(SSAM_SSH_TC_ACC1);
+ TRACE_DEFINE_ENUM(SSAM_SSH_TC_SHB);
+ TRACE_DEFINE_ENUM(SSAM_SSH_TC_POS);
++TRACE_DEFINE_ENUM(SSAM_SSH_TC_FPR);
+ 
+ #define SSAM_PTR_UID_LEN		9
+ #define SSAM_U8_FIELD_NOT_APPLICABLE	((u16)-1)
+@@ -315,7 +316,8 @@ static inline u32 ssam_trace_get_request_tc(const struct ssh_packet *p)
+ 		{ SSAM_SSH_TC_SYS,			"SYS"  },	\
+ 		{ SSAM_SSH_TC_ACC1,			"ACC1" },	\
+ 		{ SSAM_SSH_TC_SHB,			"SMB"  },	\
+-		{ SSAM_SSH_TC_POS,			"POS"  }	\
++		{ SSAM_SSH_TC_POS,			"POS"  },	\
++		{ SSAM_SSH_TC_FPR,			"FPR"  }	\
+ 	)
+ 
+ DECLARE_EVENT_CLASS(ssam_frame_class,
+diff --git a/include/linux/surface_aggregator/serial_hub.h b/include/linux/surface_aggregator/serial_hub.h
+index d8dbef6b7..47663a78d 100644
+--- a/include/linux/surface_aggregator/serial_hub.h
++++ b/include/linux/surface_aggregator/serial_hub.h
+@@ -199,7 +199,7 @@ static inline u16 ssh_crc(const u8 *buf, size_t len)
+  * exception of zero, which is not an event ID. Thus, this is also the
+  * absolute maximum number of event handlers that can be registered.
+  */
+-#define SSH_NUM_EVENTS		38
++#define SSH_NUM_EVENTS		39
+ 
+ /*
+  * SSH_NUM_TARGETS - The number of communication targets used in the protocol.
+@@ -345,6 +345,7 @@ enum ssam_ssh_tc {
+ 	SSAM_SSH_TC_ACC1 = 0x24,
+ 	SSAM_SSH_TC_SHB  = 0x25,
+ 	SSAM_SSH_TC_POS  = 0x26,  /* For obtaining Laptop Studio screen position. */
++	SSAM_SSH_TC_FPR  = 0x27,  /* Type Cover V7 Fingerprint Reader. */
+ };
+ 
+ 
+-- 
+2.56.1
+
+From 93e63b3076c61d5f3ca4eccbf2b4b978153c502d Mon Sep 17 00:00:00 2001
+From: Lars Schellhas van Kisfeld
+ <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Date: Mon, 7 Dec 2026 16:37:40 +0100
+Subject: [PATCH 20/30] power: supply: surface_battery: Don't create an empty
+ dptf directory
+
+The is_visible() callback of the "dptf" group only hides the attributes.
+sysfs still creates the directory of a named group then, so a battery
+without the "has_dptf" property gets an empty "dptf" directory. Use
+SYSFS_GROUP_VISIBLE() to hide the directory as well.
+
+Tested on a Surface Book 3 (15") with the driver built for
+7.3.6-1-surface: with the property both batteries show their six
+attributes. A test build looking for another property name creates no
+"dptf" directory, while the previous code created an empty one.
+
+Link: https://lore.kernel.org/r/20261207-surface-sb3-dptf-v1-0-491025abc4f8@schellhasconsulting.de
+Assisted-by: LLM checkpatch
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ drivers/power/supply/surface_battery.c | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/power/supply/surface_battery.c b/drivers/power/supply/surface_battery.c
+index ef319c072..5a90bc0b6 100644
+--- a/drivers/power/supply/surface_battery.c
++++ b/drivers/power/supply/surface_battery.c
+@@ -840,17 +840,19 @@ static struct attribute *spwr_dptf_attrs[] = {
+ 	NULL,
+ };
+ 
+-static umode_t spwr_dptf_is_visible(struct kobject *kobj, struct attribute *attr, int n)
++static bool spwr_dptf_group_visible(struct kobject *kobj)
+ {
+ 	struct spwr_battery_device *bat = power_supply_get_drvdata(dev_to_psy(kobj_to_dev(kobj)));
+ 
+-	return bat->has_dptf ? attr->mode : 0;
++	return bat->has_dptf;
+ }
+ 
++DEFINE_SIMPLE_SYSFS_GROUP_VISIBLE(spwr_dptf);
++
+ static const struct attribute_group spwr_dptf_group = {
+ 	.name = "dptf",
+ 	.attrs = spwr_dptf_attrs,
+-	.is_visible = spwr_dptf_is_visible,
++	.is_visible = SYSFS_GROUP_VISIBLE(spwr_dptf),
+ };
+ 
+ static const struct attribute_group *spwr_battery_groups[] = {
+-- 
+2.56.1
+
+From bf1d1f4822c0f4697705bd3a22abb825f2dd1631 Mon Sep 17 00:00:00 2001
+From: Lars Schellhas van Kisfeld
+ <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Date: Mon, 7 Dec 2026 16:37:41 +0100
+Subject: [PATCH 21/30] power: supply: surface_charger: Don't create an empty
+ dptf directory
+
+As in surface_battery, hiding the attribute leaves an empty "dptf"
+directory on an AC device without the "has_dptf" property. Use
+SYSFS_GROUP_VISIBLE() to hide the directory as well.
+
+Tested on a Surface Book 3 (15") with the driver built for
+7.3.6-1-surface: with the property the AC device shows
+adapter_rating_mw. A test build looking for another property name
+creates no "dptf" directory, while the previous code created an empty
+one.
+
+Link: https://lore.kernel.org/r/20261207-surface-sb3-dptf-v1-0-491025abc4f8@schellhasconsulting.de
+Assisted-by: LLM checkpatch
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ drivers/power/supply/surface_charger.c | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/power/supply/surface_charger.c b/drivers/power/supply/surface_charger.c
+index 60bbbade5..fcbf57ad6 100644
+--- a/drivers/power/supply/surface_charger.c
++++ b/drivers/power/supply/surface_charger.c
+@@ -12,6 +12,7 @@
+ #include <linux/mutex.h>
+ #include <linux/power_supply.h>
+ #include <linux/property.h>
++#include <linux/sysfs.h>
+ #include <linux/types.h>
+ 
+ #include <linux/surface_aggregator/device.h>
+@@ -200,17 +201,19 @@ static struct attribute *spwr_ac_dptf_attrs[] = {
+ 	NULL,
+ };
+ 
+-static umode_t spwr_ac_dptf_is_visible(struct kobject *kobj, struct attribute *attr, int n)
++static bool spwr_ac_dptf_group_visible(struct kobject *kobj)
+ {
+ 	struct spwr_ac_device *ac = power_supply_get_drvdata(dev_to_psy(kobj_to_dev(kobj)));
+ 
+-	return ac->has_artg ? attr->mode : 0;
++	return ac->has_artg;
+ }
+ 
++DEFINE_SIMPLE_SYSFS_GROUP_VISIBLE(spwr_ac_dptf);
++
+ static const struct attribute_group spwr_ac_dptf_group = {
+ 	.name = "dptf",
+ 	.attrs = spwr_ac_dptf_attrs,
+-	.is_visible = spwr_ac_dptf_is_visible,
++	.is_visible = SYSFS_GROUP_VISIBLE(spwr_ac_dptf),
+ };
+ 
+ static const struct attribute_group *spwr_ac_groups[] = {
+-- 
+2.56.1
+
+From 208c3e12f62c6882aeed8c2bcdca4186edfaae72 Mon Sep 17 00:00:00 2001
+From: Lars Schellhas van Kisfeld
+ <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Date: Mon, 7 Dec 2026 16:37:43 +0100
+Subject: [PATCH 22/30] power: supply: surface_charger: Correct the unknown
+ adapter rating text
+
+The comment says that the EC reports 0x80000000 while no rating is
+known, for example without an adapter. Without an adapter the Surface
+Book 3 reports 0. 0x80000000 was seen as the answer for a battery
+instance that does not exist.
+
+Correct the comment and the ABI text, and set the KernelVersion of the
+dptf attributes to 7.5, as sent upstream. No functional change.
+
+Link: https://lore.kernel.org/r/20261207-surface-sb3-dptf-v1-0-491025abc4f8@schellhasconsulting.de
+Assisted-by: LLM checkpatch
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ .../ABI/testing/sysfs-class-power-surface     | 23 ++++++++++---------
+ drivers/power/supply/surface_charger.c        |  6 ++++-
+ 2 files changed, 17 insertions(+), 12 deletions(-)
+
+diff --git a/Documentation/ABI/testing/sysfs-class-power-surface b/Documentation/ABI/testing/sysfs-class-power-surface
+index 176533cd3..4b5436497 100644
+--- a/Documentation/ABI/testing/sysfs-class-power-surface
++++ b/Documentation/ABI/testing/sysfs-class-power-surface
+@@ -16,7 +16,7 @@ Description:
+ 
+ What:		/sys/class/power_supply/<supply_name>/dptf/max_platform_power_mw
+ Date:		November 2026
+-KernelVersion:	7.4
++KernelVersion:	7.5
+ Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+ Description:
+ 		Maximum peak power the battery can deliver, in mW (DPTF PMAX).
+@@ -31,7 +31,7 @@ Description:
+ 
+ What:		/sys/class/power_supply/<supply_name>/dptf/max_steady_state_power_mw
+ Date:		November 2026
+-KernelVersion:	7.4
++KernelVersion:	7.5
+ Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+ Description:
+ 		Maximum sustained power the battery can deliver, in mW (DPTF PBSS).
+@@ -46,7 +46,7 @@ Description:
+ 
+ What:		/sys/class/power_supply/<supply_name>/dptf/high_freq_impedance_mohm
+ Date:		November 2026
+-KernelVersion:	7.4
++KernelVersion:	7.5
+ Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+ Description:
+ 		High-frequency impedance of the battery, in mOhm (DPTF RBHF).
+@@ -61,7 +61,7 @@ Description:
+ 
+ What:		/sys/class/power_supply/<supply_name>/dptf/no_load_voltage_mv
+ Date:		November 2026
+-KernelVersion:	7.4
++KernelVersion:	7.5
+ Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+ Description:
+ 		No-load voltage of the battery, in mV (DPTF VBNL).
+@@ -76,7 +76,7 @@ Description:
+ 
+ What:		/sys/class/power_supply/<supply_name>/dptf/available_input_power_mw
+ Date:		November 2026
+-KernelVersion:	7.4
++KernelVersion:	7.5
+ Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+ Description:
+ 		Power available to the platform from the connected power sources,
+@@ -92,7 +92,7 @@ Description:
+ 
+ What:		/sys/class/power_supply/<supply_name>/dptf/rest_of_platform_power_mw
+ Date:		November 2026
+-KernelVersion:	7.4
++KernelVersion:	7.5
+ Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+ Description:
+ 		Power of the rest of the platform, in mW (DPTF PROP), as reported
+@@ -108,13 +108,14 @@ Description:
+ 
+ What:		/sys/class/power_supply/<supply_name>/dptf/adapter_rating_mw
+ Date:		November 2026
+-KernelVersion:	7.4
++KernelVersion:	7.5
+ Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+ Description:
+ 		Power rating of the connected adapter, in mW (DPTF ARTG), as
+-		reported by the embedded controller. Reading it fails with
+-		ENODATA while no rating is known. The attribute is only present
+-		on devices whose embedded controller is known to provide the
+-		value.
++		reported by the embedded controller. It reads 0 while no adapter
++		is connected (seen on the Surface Book 3). Reading it fails with
++		ENODATA if the embedded controller has no value to give. The
++		attribute is only present on devices whose embedded controller
++		is known to provide the value.
+ 
+ 		Access: Read
+diff --git a/drivers/power/supply/surface_charger.c b/drivers/power/supply/surface_charger.c
+index fcbf57ad6..3ca464f8e 100644
+--- a/drivers/power/supply/surface_charger.c
++++ b/drivers/power/supply/surface_charger.c
+@@ -48,7 +48,11 @@ SSAM_DEFINE_SYNC_REQUEST_CL_R(ssam_bat_get_artg, __le32, {
+ 	.command_id      = 0x0f,
+ });
+ 
+-/* ARTG value while no rating is known (e.g. no adapter connected). */
++/*
++ * ARTG value the EC returns when it has no value to give (seen for a battery
++ * instance that does not exist). Without an adapter the Surface Book 3
++ * reports 0.
++ */
+ #define SPWR_AC_ARTG_UNKNOWN		0x80000000
+ 
+ /* -- Device structures. ---------------------------------------------------- */
+-- 
+2.56.1
+
+From a5cb3cd363faab43aca6521671aaa4e07fdc62c4 Mon Sep 17 00:00:00 2001
+From: Lars Schellhas van Kisfeld
+ <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Date: Mon, 7 Dec 2026 16:37:44 +0100
+Subject: [PATCH 23/30] platform/surface: aggregator_registry: Rename SP9 DPTF
+ node group to SP9
+
+Since the group of Surface Pro 12 (Intel) has its own name, "sp9" is free
+again. Rename ssam_node_group_sp9_dptf to ssam_node_group_sp9, as in the
+upstream submission. No functional change.
+
+Link: https://lore.kernel.org/r/20261207-surface-sb3-dptf-v1-0-491025abc4f8@schellhasconsulting.de
+Assisted-by: LLM checkpatch
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ drivers/platform/surface/surface_aggregator_registry.c | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/platform/surface/surface_aggregator_registry.c b/drivers/platform/surface/surface_aggregator_registry.c
+index be1691c5f..6af971ea4 100644
+--- a/drivers/platform/surface/surface_aggregator_registry.c
++++ b/drivers/platform/surface/surface_aggregator_registry.c
+@@ -458,8 +458,8 @@ static const struct software_node *ssam_node_group_sp12[] = {
+ 	NULL,
+ };
+ 
+-/* Devices for Surface Pro 9, 10 and 11 (Intel/x86), with DPTF. */
+-static const struct software_node *ssam_node_group_sp9_dptf[] = {
++/* Devices for Surface Pro 9, 10 and 11 (Intel/x86) */
++static const struct software_node *ssam_node_group_sp9[] = {
+ 	&ssam_node_root,
+ 	&ssam_node_hub_kip,
+ 	&ssam_node_bat_ac_dptf,
+@@ -542,13 +542,13 @@ static const struct acpi_device_id ssam_platform_hub_acpi_match[] = {
+ 	{ "MSHW0263", (unsigned long)ssam_node_group_sp8 },
+ 
+ 	/* Surface Pro 9 */
+-	{ "MSHW0343", (unsigned long)ssam_node_group_sp9_dptf },
++	{ "MSHW0343", (unsigned long)ssam_node_group_sp9 },
+ 
+ 	/* Surface Pro 10 */
+-	{ "MSHW0510", (unsigned long)ssam_node_group_sp9_dptf },
++	{ "MSHW0510", (unsigned long)ssam_node_group_sp9 },
+ 
+ 	/* Surface Pro 11 */
+-	{ "MSHW0583", (unsigned long)ssam_node_group_sp9_dptf },
++	{ "MSHW0583", (unsigned long)ssam_node_group_sp9 },
+ 
+ 	/* Surface Pro 12 (Intel) */
+ 	{ "MSHW0743", (unsigned long)ssam_node_group_sp12 },
+-- 
+2.56.1
+
+From e0219ec0ea93fe2612be5a4311c8e96227b05c4c Mon Sep 17 00:00:00 2001
+From: Lars Schellhas van Kisfeld
+ <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Date: Tue, 8 Dec 2026 09:08:01 +0100
+Subject: [PATCH 24/30] platform/surface: aggregator_registry: Add the Surface
+ Book 3 fans only on the 15" model
+
+The 13.5" Surface Book 3 shares the ACPI ID (MSHW0117) with the 15"
+model, so it got the three fan nodes as well, although its fans are not
+known. The EC does not answer the fan speed request for a fan that does
+not exist: on the 15" model, requests for instances that do not exist
+(SAM 2 and 3, KIP 3 and 4) were never answered and ran into the 3 s
+request timeout, while the existing fans answer within a few
+milliseconds. A node for a missing fan therefore stalls every read of
+its fan1_input for 3 s and occupies one pending request slot meanwhile.
+
+Move the fan nodes to a second Surface Book 3 group that is selected by
+the DMI product SKU of the 15" model (Surface_Book_3_1899). All other
+models with MSHW0117 keep the sensors and the DPTF nodes, without fans.
+
+This follows the automated review of the upstream submission (v1).
+
+Tested on a Surface Book 3 (15") with a test module holding the same DMI
+table: it matches there, and the same table with the 13.5" SKU
+(Surface_Book_3_1900) does not. The registry with this change has not
+been run.
+
+Link: https://lore.kernel.org/r/20261207-surface-sb3-dptf-v1-0-491025abc4f8@schellhasconsulting.de
+Link: https://github.com/linux-surface/kernel/pull/190#issuecomment-6958488299
+Assisted-by: LLM checkpatch
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ .../surface/surface_aggregator_registry.c     | 38 +++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/drivers/platform/surface/surface_aggregator_registry.c b/drivers/platform/surface/surface_aggregator_registry.c
+index 6af971ea4..5c4dea68f 100644
+--- a/drivers/platform/surface/surface_aggregator_registry.c
++++ b/drivers/platform/surface/surface_aggregator_registry.c
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <linux/acpi.h>
++#include <linux/dmi.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -277,6 +278,29 @@ static const struct software_node *ssam_node_group_gen5[] = {
+ 
+ /* Devices for Surface Book 3. */
+ static const struct software_node *ssam_node_group_sb3[] = {
++	&ssam_node_root,
++	&ssam_node_hub_base,
++	&ssam_node_bat_ac_dptf,
++	&ssam_node_bat_main_dptf,
++	&ssam_node_bat_sb3base,
++	&ssam_node_tmp_perf_profile,
++	&ssam_node_tmp_sensors,
++	&ssam_node_tmp_sensors_sb3base,
++	&ssam_node_bas_dtx,
++	&ssam_node_hid_base_keyboard,
++	&ssam_node_hid_base_touchpad,
++	&ssam_node_hid_base_iid5,
++	&ssam_node_hid_base_iid6,
++	NULL,
++};
++
++/*
++ * Devices for Surface Book 3 (15"), selected by DMI: the devices of the
++ * Surface Book 3 group and the fans. The EC does not answer the fan speed
++ * request for a fan that does not exist, and the 13.5" model shares the ACPI
++ * ID, so only the model whose fans are known gets the fan nodes.
++ */
++static const struct software_node *ssam_node_group_sb3_15in[] = {
+ 	&ssam_node_root,
+ 	&ssam_node_hub_base,
+ 	&ssam_node_bat_ac_dptf,
+@@ -617,6 +641,17 @@ static const struct of_device_id ssam_platform_hub_of_match[] __maybe_unused = {
+ 	{ },
+ };
+ 
++/* Surface Book 3 (15"), see ssam_node_group_sb3_15in. */
++static const struct dmi_system_id ssam_platform_hub_sb3_15in_dmi[] = {
++	{
++		.matches = {
++			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Microsoft Corporation"),
++			DMI_EXACT_MATCH(DMI_PRODUCT_SKU, "Surface_Book_3_1899"),
++		},
++	},
++	{ }
++};
++
+ static int ssam_platform_hub_probe(struct platform_device *pdev)
+ {
+ 	const struct software_node **nodes;
+@@ -631,6 +666,9 @@ static int ssam_platform_hub_probe(struct platform_device *pdev)
+ 			return -ENODEV;
+ 	}
+ 
++	if (nodes == ssam_node_group_sb3 && dmi_check_system(ssam_platform_hub_sb3_15in_dmi))
++		nodes = ssam_node_group_sb3_15in;
++
+ 	/*
+ 	 * As we're adding the SSAM client devices as children under this device
+ 	 * and not the SSAM controller, we need to add a device link to the
+-- 
+2.56.1
+
+From 597b0243ca0859c359a8136b31467aaf0573491d Mon Sep 17 00:00:00 2001
+From: Lars Schellhas van Kisfeld
+ <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Date: Tue, 8 Dec 2026 09:08:09 +0100
+Subject: [PATCH 25/30] power: supply: surface_battery: Keep the last complete
+ DPTF data on failure
+
+The SSAM core copies a response into the caller's buffer before the
+request helper checks its length. A short response to the DPTF request
+(for example the four-byte 0x80000000 answer the EC gives for a battery
+instance that does not exist) would therefore leave bat->dptf half
+overwritten, and the attributes would show it after a failed reload on
+resume or after an external power change.
+
+Receive into a local struct and copy it only on success.
+
+Also correct the description of the attribute names: four of them are
+names of the DPTF battery participant (INT3532) in dptf_power.c,
+rest_of_platform_power_mw is a name of the power participant (INT3407),
+and available_input_power_mw has no counterpart there. The ABI text now
+says that the values are per battery; on the Surface Book 3 the two
+batteries report different ones.
+
+This follows the automated review of the upstream submission (v1).
+
+Tested on a Surface Book 3 (15") with the driver built for
+7.3.6-1-surface: both batteries show the six values, and after
+unplugging the Surface PSU the available input power of both went to 0
+and after plugging it back in returned to 72.7 W and 119.25 W, with no
+kernel messages.
+
+Link: https://lore.kernel.org/r/20261207-surface-sb3-dptf-v1-0-491025abc4f8@schellhasconsulting.de
+Assisted-by: LLM checkpatch
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ .../ABI/testing/sysfs-class-power-surface     | 10 ++++++---
+ drivers/power/supply/surface_battery.c        | 21 +++++++++++++------
+ 2 files changed, 22 insertions(+), 9 deletions(-)
+
+diff --git a/Documentation/ABI/testing/sysfs-class-power-surface b/Documentation/ABI/testing/sysfs-class-power-surface
+index 4b5436497..325059822 100644
+--- a/Documentation/ABI/testing/sysfs-class-power-surface
++++ b/Documentation/ABI/testing/sysfs-class-power-surface
+@@ -79,8 +79,10 @@ Date:		November 2026
+ KernelVersion:	7.5
+ Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+ Description:
+-		Power available to the platform from the connected power sources,
+-		in mW, as reported by the embedded controller.
++		Power available from the connected power sources, in mW, as
++		reported by the embedded controller with this battery's data.
++		On a device with two batteries each one has its own value; on
++		the Surface Book 3 the two values differ.
+ 
+ 		The embedded controller provides this value for platform power
+ 		management (DPTF) and updates it when the power source changes
+@@ -96,7 +98,9 @@ KernelVersion:	7.5
+ Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+ Description:
+ 		Power of the rest of the platform, in mW (DPTF PROP), as reported
+-		by the embedded controller.
++		by the embedded controller with this battery's data. On a device
++		with two batteries each one has its own value; on the Surface
++		Book 3 the two values differ.
+ 
+ 		The embedded controller provides this value for platform power
+ 		management (DPTF) and updates it when the power source changes
+diff --git a/drivers/power/supply/surface_battery.c b/drivers/power/supply/surface_battery.c
+index 5a90bc0b6..8ced09c41 100644
+--- a/drivers/power/supply/surface_battery.c
++++ b/drivers/power/supply/surface_battery.c
+@@ -84,8 +84,9 @@ static_assert(sizeof(struct spwr_bst) == 16);
+ 
+ /*
+  * Battery data for platform power management (DPTF), command 0x53. The EC
+- * also sends it as an event when the power source changes. The field names
+- * follow the DPTF battery participant (see drivers/acpi/dptf/dptf_power.c).
++ * also sends it as an event when the power source changes. The names of the
++ * DPTF objects (PMAX, PBSS, RBHF, VBNL, PROP) are those used by
++ * drivers/acpi/dptf/dptf_power.c.
+  */
+ struct spwr_dptf {
+ 	__u8 version;
+@@ -241,15 +242,23 @@ static void spwr_battery_check_dptf_version(struct spwr_battery_device *bat)
+ 
+ static int spwr_battery_load_dptf_unlocked(struct spwr_battery_device *bat)
+ {
++	struct spwr_dptf dptf;
+ 	int status;
+ 
+ 	lockdep_assert_held(&bat->lock);
+ 
+-	status = ssam_retry(ssam_bat_get_dptf, bat->sdev, &bat->dptf);
+-	if (!status)
+-		spwr_battery_check_dptf_version(bat);
++	/*
++	 * A short response is copied before its length is checked, so receive
++	 * into a local buffer to keep the last complete data on failure.
++	 */
++	status = ssam_retry(ssam_bat_get_dptf, bat->sdev, &dptf);
++	if (status)
++		return status;
+ 
+-	return status;
++	bat->dptf = dptf;
++	spwr_battery_check_dptf_version(bat);
++
++	return 0;
+ }
+ 
+ /* Reload the DPTF data, which can go stale while the driver is not notified. */
+-- 
+2.56.1
+
+From 1a9bf56b6d9602e2cf59ffece4608c308d0a5019 Mon Sep 17 00:00:00 2001
+From: Lars Schellhas van Kisfeld
+ <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Date: Mon, 14 Dec 2026 09:13:30 +0100
+Subject: [PATCH 26/30] power: supply: surface_charger: Request the adapter
+ rating at probe
+
+The driver creates dptf/adapter_rating_mw on every AC device with the
+"has_dptf" property without trying the request. An EC that does not
+support the request does not answer it, so on a device that has the
+property but no support, every read of the attribute would run into the
+request timeout and occupy one of the pending request slots of the
+controller meanwhile. surface_battery already sends its DPTF request
+once at probe and drops the attributes if it fails.
+
+Do the same here: request the adapter rating once at probe and create
+the attribute only if that succeeds. Otherwise log a warning and go on
+without it.
+
+This is part of version 2 of the upstream submission.
+
+Tested on a Surface Book 3 (15") with the driver built for
+7.3.6-1-surface: loaded with the Surface PSU it reads 120000, loaded
+without it 0 and 120000 after plugging it in, and a test build in which
+the probe request is forced to fail logs the warning and creates no
+"dptf" directory.
+
+Link: https://lore.kernel.org/r/20261214-surface-sb3-dptf-v2-0-7d845d21032c@schellhasconsulting.de
+Assisted-by: LLM checkpatch
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ drivers/power/supply/surface_charger.c | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/power/supply/surface_charger.c b/drivers/power/supply/surface_charger.c
+index 3ca464f8e..944ce4524 100644
+--- a/drivers/power/supply/surface_charger.c
++++ b/drivers/power/supply/surface_charger.c
+@@ -74,7 +74,7 @@ struct spwr_ac_device {
+ 	struct mutex lock;  /* Guards access to state below. */
+ 
+ 	__le32 state;
+-	bool has_artg;	/* the device supports the ARTG request (device property) */
++	bool has_artg;	/* the device supports the ARTG request (property and probe) */
+ };
+ 
+ 
+@@ -258,6 +258,7 @@ static void spwr_ac_init(struct spwr_ac_device *ac, struct ssam_device *sdev,
+ static int spwr_ac_register(struct spwr_ac_device *ac)
+ {
+ 	struct power_supply_config psy_cfg = {};
++	__le32 artg;
+ 	__le32 sta;
+ 	int status;
+ 
+@@ -271,9 +272,16 @@ static int spwr_ac_register(struct spwr_ac_device *ac)
+ 
+ 	/*
+ 	 * An EC that does not support the ARTG request does not answer it, so
+-	 * only send it on devices marked as supporting it.
++	 * only send it on devices marked as supporting it. Create the attribute
++	 * only if the request succeeds here.
+ 	 */
+-	ac->has_artg = device_property_read_bool(&ac->sdev->dev, "has_dptf");
++	if (device_property_read_bool(&ac->sdev->dev, "has_dptf")) {
++		status = ssam_retry(ssam_bat_get_artg, ac->sdev, &artg);
++		if (status)
++			dev_warn(&ac->sdev->dev, "failed to read adapter rating: %d\n", status);
++		else
++			ac->has_artg = true;
++	}
+ 
+ 	psy_cfg.drv_data = ac;
+ 	psy_cfg.attr_grp = spwr_ac_groups;
+-- 
+2.56.1
+
+From e34a65f9145e3ee127b907c02fe66fcc3bcbbd4b Mon Sep 17 00:00:00 2001
+From: Lars Schellhas van Kisfeld
+ <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Date: Mon, 14 Dec 2026 09:13:31 +0100
+Subject: [PATCH 27/30] power: supply: surface_battery: Align with the upstream
+ submission
+
+Use u8 for the version byte in struct spwr_dptf, as the rest of the
+driver does, and date the ABI entries of the DPTF attributes December
+2026, as in version 2 of the upstream submission. No functional change.
+
+Link: https://lore.kernel.org/r/20261214-surface-sb3-dptf-v2-0-7d845d21032c@schellhasconsulting.de
+Assisted-by: LLM checkpatch
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ .../ABI/testing/sysfs-class-power-surface          | 14 +++++++-------
+ drivers/power/supply/surface_battery.c             |  2 +-
+ 2 files changed, 8 insertions(+), 8 deletions(-)
+
+diff --git a/Documentation/ABI/testing/sysfs-class-power-surface b/Documentation/ABI/testing/sysfs-class-power-surface
+index 325059822..f76beefc5 100644
+--- a/Documentation/ABI/testing/sysfs-class-power-surface
++++ b/Documentation/ABI/testing/sysfs-class-power-surface
+@@ -15,7 +15,7 @@ Description:
+ 		of the battery
+ 
+ What:		/sys/class/power_supply/<supply_name>/dptf/max_platform_power_mw
+-Date:		November 2026
++Date:		December 2026
+ KernelVersion:	7.5
+ Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+ Description:
+@@ -30,7 +30,7 @@ Description:
+ 		Access: Read
+ 
+ What:		/sys/class/power_supply/<supply_name>/dptf/max_steady_state_power_mw
+-Date:		November 2026
++Date:		December 2026
+ KernelVersion:	7.5
+ Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+ Description:
+@@ -45,7 +45,7 @@ Description:
+ 		Access: Read
+ 
+ What:		/sys/class/power_supply/<supply_name>/dptf/high_freq_impedance_mohm
+-Date:		November 2026
++Date:		December 2026
+ KernelVersion:	7.5
+ Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+ Description:
+@@ -60,7 +60,7 @@ Description:
+ 		Access: Read
+ 
+ What:		/sys/class/power_supply/<supply_name>/dptf/no_load_voltage_mv
+-Date:		November 2026
++Date:		December 2026
+ KernelVersion:	7.5
+ Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+ Description:
+@@ -75,7 +75,7 @@ Description:
+ 		Access: Read
+ 
+ What:		/sys/class/power_supply/<supply_name>/dptf/available_input_power_mw
+-Date:		November 2026
++Date:		December 2026
+ KernelVersion:	7.5
+ Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+ Description:
+@@ -93,7 +93,7 @@ Description:
+ 		Access: Read
+ 
+ What:		/sys/class/power_supply/<supply_name>/dptf/rest_of_platform_power_mw
+-Date:		November 2026
++Date:		December 2026
+ KernelVersion:	7.5
+ Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+ Description:
+@@ -111,7 +111,7 @@ Description:
+ 		Access: Read
+ 
+ What:		/sys/class/power_supply/<supply_name>/dptf/adapter_rating_mw
+-Date:		November 2026
++Date:		December 2026
+ KernelVersion:	7.5
+ Contact:	Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+ Description:
+diff --git a/drivers/power/supply/surface_battery.c b/drivers/power/supply/surface_battery.c
+index 8ced09c41..3de02532b 100644
+--- a/drivers/power/supply/surface_battery.c
++++ b/drivers/power/supply/surface_battery.c
+@@ -89,7 +89,7 @@ static_assert(sizeof(struct spwr_bst) == 16);
+  * drivers/acpi/dptf/dptf_power.c.
+  */
+ struct spwr_dptf {
+-	__u8 version;
++	u8 version;
+ 	__le32 max_platform_power;	/* mW, peak power the battery can deliver (PMAX) */
+ 	__le32 max_steady_state_power;	/* mW, sustained battery power (PBSS) */
+ 	__le16 high_freq_impedance;	/* mOhm (RBHF) */
+-- 
+2.56.1
+
+From 6ed9ef90ba7e98154f012f501d3d41591b39e76f Mon Sep 17 00:00:00 2001
+From: Emfox Zhou <emfox@debian.org>
+Date: Fri, 20 Nov 2026 22:51:16 +0800
+Subject: [PATCH 28/30] platform/surface: aggregator_registry: Add thermal
+ sensors and fan to Surface Pro 8
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The Surface Pro 8 device group lists the performance profile target but
+neither the sensor subfunction of that target nor the fan speed target,
+so surface_temp and surface_fan have nothing to bind to and the EC skin
+temperatures and the fan speed stay invisible to userspace.
+
+Verified on a Surface Pro 8 (i7-1185G7): all 11 sensors read back
+between 34.9 and 50.6 degrees Celsius, including the three I_VTS
+channels used for skin temperature, and the fan reports 4592 RPM.
+
+Signed-off-by: Emfox Zhou <emfox@debian.org>
+Link: https://patch.msgid.link/20261120145116.870772-1-emfox@debian.org
+Reviewed-by: Ilpo Järvinen <ilpo.jarvinen@linux.intel.com>
+Signed-off-by: Ilpo Järvinen <ilpo.jarvinen@linux.intel.com>
+(cherry picked from commit 3c2ca14d29af3ecfb7ba8df5ad5874211b2bc827)
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ drivers/platform/surface/surface_aggregator_registry.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/platform/surface/surface_aggregator_registry.c b/drivers/platform/surface/surface_aggregator_registry.c
+index 5c4dea68f..7b22bd285 100644
+--- a/drivers/platform/surface/surface_aggregator_registry.c
++++ b/drivers/platform/surface/surface_aggregator_registry.c
+@@ -453,6 +453,8 @@ static const struct software_node *ssam_node_group_sp8[] = {
+ 	&ssam_node_bat_ac_dptf,
+ 	&ssam_node_bat_main_dptf,
+ 	&ssam_node_tmp_perf_profile,
++	&ssam_node_tmp_sensors,
++	&ssam_node_fan_speed,
+ 	&ssam_node_kip_tablet_switch,
+ 	&ssam_node_hid_kip_keyboard,
+ 	&ssam_node_hid_kip_penstash,
+-- 
+2.56.1
+
+From 1feb031fe6c8fe534b9ce319c402bffd344de29a Mon Sep 17 00:00:00 2001
+From: Lars Schellhas van Kisfeld
+ <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Date: Wed, 2 Dec 2026 12:52:37 +0100
+Subject: [PATCH 29/30] platform/surface: aggregator_registry: Add thermal
+ sensors and fan speed for Surface Laptop 4 (Intel)
+
+The Surface Laptop 4 (Intel) EC provides the same thermal sensor (TMP,
+function 2) and fan speed (FAN, instance 1) interfaces as the newer
+devices that already list them, but its node group does not include
+them. Add both nodes so that surface_temp and surface_fan can bind.
+
+The Intel models use the ACPI ID MSHW0250, which shared
+ssam_node_group_sl3_dptf with MSHW0110 (Surface Laptop 3 and 4, 15",
+AMD). Give MSHW0250 a group of its own: it has every node of
+ssam_node_group_sl3_dptf plus the two new ones. MSHW0110 keeps its
+group unchanged. Update the comments of the group and of the ID list.
+
+The Surface Laptop 4 models and where they end up:
+
+  13.5", Intel  MSHW0250  new group  ID: registry entry since 2021, and
+                                      the Windows driver package (below)
+  15", Intel    MSHW0250  new group  ID and readings measured (below)
+  15", AMD      MSHW0110  unchanged  ID: registry entry since 2021
+  13.5", AMD    not known            no registry entry names it
+
+No model loses a node: a model on MSHW0250 gains the two nodes, a model
+on MSHW0110 keeps what it had. The 15" Intel model was not named in
+the comments before; it reports MSHW0250, so the ID list now names it.
+The ACPI ID of the 13.5" AMD model is not known to me. If it is
+MSHW0110, nothing changes for it. If it is MSHW0250, it gets the two
+nodes without a measurement.
+
+The Windows driver package for the Surface Laptop 4 with Intel processor
+(26.091.11858.0) carries the power management configuration for the
+13.5" and the 15" model. Its integration driver binds to ACPI\MSHW0250,
+and to no other ID.
+
+Evidence: a Surface Laptop 4 (15", Intel, SKU Surface_Laptop_4_1978:1979,
+i7-1185G7, ACPI ID MSHW0250, kernel 7.2.15-4-omarchy, which has no nodes
+for the device) answered the read requests that the two drivers send.
+They were sent through the SSAM debug device:
+
+  - TMP 0x04 (available sensors), SAM target: mask 0x07f6, i.e. the
+    sensors 2, 3 and 5 to 11. surface_temp makes only the sensors in
+    the mask visible.
+  - TMP 0x0e (name) for each of them: I_RTS2, I_RTS3, I_RTS5 to I_RTS8
+    and I_VTS1 to I_VTS3, in the layout that surface_temp expects.
+  - TMP 0x01 (temperature) for each of them: 31 to 47 degrees C when the
+    run started. During a CPU load of 150 s the readings rose (sensor 2
+    from 47 to 60 degrees C).
+  - FAN 0x01, instance 1: about 4900 rpm when the run started and up
+    to about 7900 rpm under the load.
+
+Not tested: no device has run a kernel with this patch, so the binding
+of surface_temp and surface_fan to the nodes was not observed. Only the
+15" Intel model was measured. The driver package has one SAM firmware
+image for both sizes, which suggests the same interfaces on the 13.5"
+model, but that is not a measurement.
+
+The analysis, the patch and this changelog were prepared with the help
+of an AI coding assistant (Claude, Anthropic). The evidence is the
+tester's report; I did not test on a Surface Laptop 4 myself. I
+reviewed the change.
+
+Link: https://github.com/larsschellhas/linux-surface-power/issues/6
+Assisted-by: LLM checkpatch
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ .../surface/surface_aggregator_registry.c     | 20 ++++++++++++++++---
+ 1 file changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/platform/surface/surface_aggregator_registry.c b/drivers/platform/surface/surface_aggregator_registry.c
+index 7b22bd285..6743eb43b 100644
+--- a/drivers/platform/surface/surface_aggregator_registry.c
++++ b/drivers/platform/surface/surface_aggregator_registry.c
+@@ -332,7 +332,7 @@ static const struct software_node *ssam_node_group_sl3[] = {
+ 	NULL,
+ };
+ 
+-/* Devices for Surface Laptop 3 (15", AMD) and 4 (13", Intel; 15", AMD), with DPTF. */
++/* Devices for Surface Laptop 3 (15", AMD) and 4 (15", AMD), with DPTF. */
+ static const struct software_node *ssam_node_group_sl3_dptf[] = {
+ 	&ssam_node_root,
+ 	&ssam_node_bat_ac_dptf,
+@@ -344,6 +344,20 @@ static const struct software_node *ssam_node_group_sl3_dptf[] = {
+ 	NULL,
+ };
+ 
++/* Devices for Surface Laptop 4 (13", 15", Intel). */
++static const struct software_node *ssam_node_group_sl4[] = {
++	&ssam_node_root,
++	&ssam_node_bat_ac_dptf,
++	&ssam_node_bat_main_dptf,
++	&ssam_node_tmp_perf_profile,
++	&ssam_node_tmp_sensors,
++	&ssam_node_fan_speed,
++	&ssam_node_hid_main_keyboard,
++	&ssam_node_hid_main_touchpad,
++	&ssam_node_hid_main_iid5,
++	NULL,
++};
++
+ /* Devices for Surface Laptop 5. */
+ static const struct software_node *ssam_node_group_sl5[] = {
+ 	&ssam_node_root,
+@@ -597,8 +611,8 @@ static const struct acpi_device_id ssam_platform_hub_acpi_match[] = {
+ 	/* Surface Laptop 3 (15", AMD) and 4 (15", AMD) */
+ 	{ "MSHW0110", (unsigned long)ssam_node_group_sl3_dptf },
+ 
+-	/* Surface Laptop 4 (13", Intel) */
+-	{ "MSHW0250", (unsigned long)ssam_node_group_sl3_dptf },
++	/* Surface Laptop 4 (13", 15", Intel) */
++	{ "MSHW0250", (unsigned long)ssam_node_group_sl4 },
+ 
+ 	/* Surface Laptop 5 */
+ 	{ "MSHW0350", (unsigned long)ssam_node_group_sl5 },
+-- 
+2.56.1
+
+From 1f4df7c63f160cd823c791920f7ffbe2be4df457 Mon Sep 17 00:00:00 2001
+From: Lars Schellhas van Kisfeld
+ <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Date: Tue, 8 Dec 2026 09:09:15 +0100
+Subject: [PATCH 30/30] platform/surface: aggregator_registry: Add thermal
+ sensors for Surface Pro 7+
+
+The Surface Pro 7+ EC provides the same thermal sensor interface (TMP,
+function 2) as the newer devices that already list it, but the Surface
+Pro 7+ node group does not include it. Add the node so that surface_temp
+can bind.
+
+The group is used only for the ACPI ID MSHW0119, so no other device
+gets the node.
+
+Evidence: a Surface Pro 7+ (SKU Surface_Pro_7+_1960, i7-1165G7, ACPI ID
+MSHW0119) answered the read requests that the driver sends. They were
+sent through the SSAM debug device because the kernel had no node for
+the device:
+
+  - TMP 0x04 (available sensors), SAM target: mask 0x0fff, i.e. the
+    sensors 1 to 12. surface_temp supports up to 16.
+  - TMP 0x0e (name) for each of them: I_RTS1 to I_RTS8 and I_VTS1 to
+    I_VTS4, in the layout that surface_temp expects.
+  - TMP 0x01 (temperature) for each of them: 28.5 to 38.4 degrees C at
+    idle (kernel 7.3.6-arch1-1-surface).
+
+The fan speed node is left out on purpose. The measured model has a fan
+(3614 rpm in an earlier run), but models of the Surface Pro 7+ without
+a fan are reported to exist, and nothing tells them apart under this
+ACPI ID. On the Surface Book 3, the EC does not answer the fan speed
+request for a fan that does not exist, so each read of such a node's
+fan1_input stalls for the 3 s request timeout. Whether the Surface Pro
+7+ EC behaves the same is not known.
+
+Not tested: the temperatures were read once, at idle, without a load
+run, so it was not observed that they follow the load. No device has
+run a kernel with this patch, so the binding of surface_temp to the
+node was not observed.
+
+The analysis, the patch and this changelog were prepared with the help
+of an AI coding assistant (Claude, Anthropic). The evidence is the
+tester's reports; I did not test on a Surface Pro 7+ myself. I reviewed
+the change.
+
+Link: https://github.com/larsschellhas/linux-surface-power/issues/2
+Link: https://github.com/larsschellhas/linux-surface-power/issues/2#issuecomment-7342698573
+Assisted-by: LLM checkpatch
+Signed-off-by: Lars Schellhas van Kisfeld <lars.schellhas-van-kisfeld@schellhasconsulting.de>
+Patchset: surface-sam
+---
+ drivers/platform/surface/surface_aggregator_registry.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/platform/surface/surface_aggregator_registry.c b/drivers/platform/surface/surface_aggregator_registry.c
+index 6743eb43b..0e9803301 100644
+--- a/drivers/platform/surface/surface_aggregator_registry.c
++++ b/drivers/platform/surface/surface_aggregator_registry.c
+@@ -457,6 +457,7 @@ static const struct software_node *ssam_node_group_sp7_dptf[] = {
+ 	&ssam_node_bat_ac_dptf,
+ 	&ssam_node_bat_main_dptf,
+ 	&ssam_node_tmp_perf_profile,
++	&ssam_node_tmp_sensors,
+ 	NULL,
+ };
+ 
+-- 
+2.56.1
+
