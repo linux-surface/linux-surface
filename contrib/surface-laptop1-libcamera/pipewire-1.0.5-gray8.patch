@@ -1,0 +1,155 @@
+diff --git a/spa/plugins/libcamera/libcamera-device.cpp b/spa/plugins/libcamera/libcamera-device.cpp
+index b25a4eb..1a8bd52 100644
+--- a/spa/plugins/libcamera/libcamera-device.cpp
++++ b/spa/plugins/libcamera/libcamera-device.cpp
+@@ -74,7 +74,7 @@ static std::string cameraModel(const Camera *camera)
+ 	const ControlList &props = camera->properties();
+ 
+ 	if (auto model = props.get(properties::Model))
+-		return std::move(model.value());
++		return std::string(*model);
+ 
+ 	return camera->id();
+ }
+@@ -85,11 +85,11 @@ static const char *cameraLoc(const Camera *camera)
+ 
+ 	if (auto location = props.get(properties::Location)) {
+ 		switch (location.value()) {
+-		case properties::CameraLocationFront:
++		case properties::LocationFront:
+ 			return "front";
+-		case properties::CameraLocationBack:
++		case properties::LocationBack:
+ 			return "back";
+-		case properties::CameraLocationExternal:
++		case properties::LocationExternal:
+ 			return "external";
+ 		}
+ 	}
+@@ -215,7 +215,7 @@ static int impl_set_param(void *object,
+ }
+ 
+ static const struct spa_device_methods impl_device = {
+-	SPA_VERSION_DEVICE_METHODS,
++	.version = SPA_VERSION_DEVICE_METHODS,
+ 	.add_listener = impl_add_listener,
+ 	.sync = impl_sync,
+ 	.enum_params = impl_enum_params,
+diff --git a/spa/plugins/libcamera/libcamera-manager.cpp b/spa/plugins/libcamera/libcamera-manager.cpp
+index c21281b..c179e9e 100644
+--- a/spa/plugins/libcamera/libcamera-manager.cpp
++++ b/spa/plugins/libcamera/libcamera-manager.cpp
+@@ -352,7 +352,7 @@ impl_device_add_listener(void *object, struct spa_hook *listener,
+ }
+ 
+ static const struct spa_device_methods impl_device = {
+-	SPA_VERSION_DEVICE_METHODS,
++	.version = SPA_VERSION_DEVICE_METHODS,
+ 	.add_listener = impl_device_add_listener,
+ };
+ 
+diff --git a/spa/plugins/libcamera/libcamera-source.cpp b/spa/plugins/libcamera/libcamera-source.cpp
+index 3d92734..6e9315d 100644
+--- a/spa/plugins/libcamera/libcamera-source.cpp
++++ b/spa/plugins/libcamera/libcamera-source.cpp
+@@ -561,7 +561,11 @@ next:
+ 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(n_buffers, n_buffers, n_buffers),
+ 			SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(1),
+ 			SPA_PARAM_BUFFERS_size,    SPA_POD_Int(port->streamConfig.frameSize),
+-			SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(port->streamConfig.stride));
++			SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(port->streamConfig.stride),
++			SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(
++				port->streamConfig.pixelFormat == formats::NV12
++					? 1 << SPA_DATA_MemFd
++					: (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_DmaBuf)));
+ 		break;
+ 	}
+ 	case SPA_PARAM_Meta:
+@@ -905,7 +909,7 @@ static int impl_node_process(void *object)
+ }
+ 
+ static const struct spa_node_methods impl_node = {
+-	SPA_VERSION_NODE_METHODS,
++	.version = SPA_VERSION_NODE_METHODS,
+ 	.add_listener = impl_node_add_listener,
+ 	.set_callbacks = impl_node_set_callbacks,
+ 	.sync = impl_node_sync,
+diff --git a/spa/plugins/libcamera/libcamera-utils.cpp b/spa/plugins/libcamera/libcamera-utils.cpp
+index 4604f00..f6fe46c 100644
+--- a/spa/plugins/libcamera/libcamera-utils.cpp
++++ b/spa/plugins/libcamera/libcamera-utils.cpp
+@@ -22,7 +22,9 @@ int spa_libcamera_open(struct impl *impl)
+ 		return 0;
+ 
+ 	spa_log_info(impl->log, "open camera %s", impl->device_id.c_str());
+-	impl->camera->acquire();
++	int res = impl->camera->acquire();
++	if (res < 0)
++		return res;
+ 
+ 	impl->allocator = new FrameBufferAllocator(impl->camera);
+ 
+@@ -143,6 +145,7 @@ static int spa_libcamera_clear_buffers(struct impl *impl, struct port *port)
+ 		}
+ 		if (SPA_FLAG_IS_SET(b->flags, BUFFER_FLAG_ALLOCATED)) {
+ 			close(d[0].fd);
++			d[0].fd = -1;
+ 		}
+ 		d[0].type = SPA_ID_INVALID;
+ 	}
+@@ -176,6 +179,8 @@ static const struct format_info format_info[] = {
+ 	MAKE_FMT(formats::RGBA8888, RGBA, video, raw),
+ 	MAKE_FMT(formats::BGRA8888, BGRA, video, raw),
+ 
++	MAKE_FMT(formats::R8, GRAY8, video, raw),
++
+ 	MAKE_FMT(formats::YUYV, YUY2, video, raw),
+ 	MAKE_FMT(formats::YVYU, YVYU, video, raw),
+ 	MAKE_FMT(formats::UYVY, UYVY, video, raw),
+@@ -501,6 +506,8 @@ next:
+ 
+ 	ctrl_id = it->first;
+ 	ctrl_info = it->second;
++	if (ctrl_info.min().isArray() || ctrl_info.max().isArray() || ctrl_info.def().isArray())
++		goto next;
+ 
+ 	id = control_to_prop_id(impl, ctrl_id->id());
+ 
+@@ -771,7 +778,7 @@ mmap_init(struct impl *impl, struct port *port,
+ 	for (i = 0; i < n_buffers; i++) {
+ 		struct buffer *b;
+ 
+-		if (buffers[i]->n_datas < 1) {
++		if (buffers[i]->n_datas != 1) {
+ 			spa_log_error(impl->log, "invalid buffer data");
+ 			return -EINVAL;
+ 		}
+@@ -806,7 +813,16 @@ mmap_init(struct impl *impl, struct port *port,
+ 			if (port->memtype == SPA_DATA_DmaBuf ||
+ 			    port->memtype == SPA_DATA_MemFd) {
+ 				d[j].flags |= SPA_DATA_FLAG_MAPPABLE;
+-				d[j].fd = bufs[i]->planes()[j].fd.get();
++				/*
++				 * PipeWire receives a single contiguous block. Retain
++				 * libcamera's fd across SPA buffer pool release.
++				 */
++				d[j].fd = fcntl(bufs[i]->planes()[0].fd.get(), F_DUPFD_CLOEXEC, 0);
++				if (d[j].fd < 0) {
++					int error = -errno;
++					spa_libcamera_clear_buffers(impl, port);
++					return error;
++				}
+ 				spa_log_debug(impl->log, "Got fd = %ld for buffer: #%d", d[j].fd, i);
+ 				d[j].data = NULL;
+ 				SPA_FLAG_SET(b->flags, BUFFER_FLAG_ALLOCATED);
+@@ -830,9 +846,9 @@ mmap_init(struct impl *impl, struct port *port,
+ 				return -EIO;
+ 			}
+ 		}
++		++port->n_buffers;
+ 		spa_libcamera_buffer_recycle(impl, port, i);
+ 	}
+-	port->n_buffers = n_buffers;
+ 	spa_log_debug(impl->log, "we have %d buffers", n_buffers);
+ 
+ 	return 0;
