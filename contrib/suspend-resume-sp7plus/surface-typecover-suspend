@@ -1,0 +1,44 @@
+#!/bin/bash
+# Surface Pro 7+ Type Cover suspend entry workaround.
+#
+# The folded Type Cover stops answering HID reports, which makes hid-multitouch
+# queue control requests that time out in usbhid suspend for 10 s. Unbind
+# hid-multitouch while the lid is closed so usbhid has nothing pending; the
+# cover re-enumerates and binds again after resume.
+set -u
+
+cover_ids="0003:045E:09C0.*"
+driver=/sys/bus/hid/drivers/hid-multitouch
+
+lid_closed() {
+  case "$(cat /proc/acpi/button/lid/LID0/state 2>/dev/null || true)" in
+    *closed*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+case "${1:-}" in
+  pre)
+    lid_closed || exit 0
+    for dev in "$driver"/$cover_ids; do
+      [ -e "$dev" ] || continue
+      printf "%s\n" "${dev##*/}" > "$driver/unbind" 2>/dev/null || true
+    done
+    ;;
+  post)
+    # A fresh enumeration auto-binds hid-multitouch; give it a moment.
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      for dev in "$driver"/$cover_ids; do
+        [ -e "$dev" ] && exit 0
+      done
+      sleep 0.2
+    done
+    # If the cover stayed on the same USB device, bind it back ourselves.
+    for dev in /sys/bus/hid/devices/$cover_ids; do
+      [ -e "$dev" ] || continue
+      [ -e "$dev/driver" ] && continue
+      printf "%s\n" "${dev##*/}" > "$driver/bind" 2>/dev/null || true
+    done
+    ;;
+esac
+exit 0
